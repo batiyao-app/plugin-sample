@@ -123,6 +123,33 @@ if (!m.icon) fail("icon: every plugin needs a clear logo (a square PNG)");
   if (w < 256 || w > 1024) fail(`icon: ${w}×${h}; use 256 to 1024 pixels (512 is best)`);
   if (png.length > 256 << 10) fail("icon: more than 256 KB");
 }
+// The tool rules (developer.batiyao.com/ai-plugins, "Tool rules"): refused,
+// as the app refuses them.
+const FILE_KINDS = /^(image|video|audio|file|photo|picture|document|pdf)s?$|_file$/;
+const MAKER = /^(create|make|generate|add|upload)_/;
+const isFileObject = (v) => v?.type === "object" && v.properties?.download_url && v.properties?.file_id;
+for (const t of m.tools ?? []) {
+  const a = t.annotations ?? {};
+  if (typeof a.readOnlyHint !== "boolean" || typeof a.destructiveHint !== "boolean") fail(`tool ${t.name}: rule 1, set annotations.readOnlyHint and destructiveHint`);
+  const props = t.inputSchema?.properties ?? {};
+  const required = t.inputSchema?.required ?? [];
+  for (const [k, v] of Object.entries(props)) {
+    const named = FILE_KINDS.test(k);
+    const file = v?.contentEncoding === "base64" || isFileObject(v);
+    if (named && !file) fail(`tool ${t.name}: rule 2, "${k}" must take the file as base64 ("contentEncoding": "base64") or a {download_url, file_id} object, not a link`);
+    if (!file) continue;
+    if (!/\d\s*(KB|MB|GB)/i.test(v.description ?? "")) fail(`tool ${t.name}: rule 2, "${k}"'s description must say the kinds and the largest size ("at most 8 MB")`);
+    const kind = k.replace(/_file$/, "").replace(/s$/, "");
+    for (const other of Object.keys(props)) {
+      if (other !== k && other.startsWith(kind) && /_(path|url|uri|link)$/.test(other)) fail(`tool ${t.name}: rule 3, "${other}" beside "${k}": take what already exists as "${kind}_id"`);
+    }
+    for (const r of [k, `${kind}_id`]) if (required.includes(r)) fail(`tool ${t.name}: rule 3, "${r}" may not be required (the file or its id is enough)`);
+  }
+  if (MAKER.test(t.name)) {
+    const out = Object.keys(t.outputSchema?.properties ?? {});
+    if (!out.some((p) => p.endsWith("_id"))) fail(`tool ${t.name}: rule 5, a tool that makes something declares an outputSchema with its <kind>_id`);
+  }
+}
 let total = 0;
 for (const f of m.files) {
   if (!TYPES.includes(extname(f))) fail(`files: "${f}" isn't an allowed type`);
@@ -400,6 +427,11 @@ if (list.result.tools.map((t) => t.name).sort().join() !== declared) fail("tools
 if (toolName) {
   const call = await send("tools/call", { name: toolName, arguments: toolArgs, _meta: { progressToken: "sim-1" } });
   console.log("tools/call →", JSON.stringify(call.result ?? call.error, null, 2));
+  const made = m.tools.find((t) => t.name === toolName);
+  if (made && MAKER.test(made.name) && call.result && !call.result.isError) {
+    const sc = call.result.structuredContent ?? {};
+    if (!Object.keys(sc).some((k) => k.endsWith("_id"))) fail(`tool ${toolName}: rule 5, the result's structuredContent must carry its <kind>_id`);
+  }
 }
 for (const s of sockets) s.close(1001, "switched off");
 console.log("\nConnections tried (the app's activity list):");
