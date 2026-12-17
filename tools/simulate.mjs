@@ -85,6 +85,36 @@ function checkSecrets(origin, ...parts) {
   }
 }
 
+// The cookie rule (1.1): a Cookie header goes to a site only if every cookie
+// in it is the person's own for that site (a sensitive setting sent_to it)
+// or one that site set in a Set-Cookie to this plugin. Otherwise the whole
+// header is dropped and the request goes without it.
+const sensitiveFor = (origin) => Object.entries(m.user_config ?? {})
+  .filter(([, c]) => c.sensitive && (c.sent_to ?? []).includes(origin))
+  .map(([k]) => config[k]).filter((v) => typeof v === "string" && v);
+const siteCookies = new Map(); // origin -> Set of "name=value"
+function cookieRule(origin, headers, entry) {
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === "cookie");
+  if (!key) return;
+  const own = sensitiveFor(origin);
+  const set = siteCookies.get(origin) ?? new Set();
+  const ok = headers[key].split(";").map((c) => c.trim()).filter(Boolean).every((pair) => {
+    const value = pair.slice(pair.indexOf("=") + 1);
+    return set.has(pair) || own.some((v) => v === value || v.includes(pair));
+  });
+  if (!ok) {
+    delete headers[key];
+    entry.note = `cookie not sent: you haven't signed in to ${origin} through this plugin`;
+  }
+}
+function rememberCookies(origin, res) {
+  const list = res.headers.getSetCookie?.() ?? [];
+  if (!list.length) return;
+  const set = siteCookies.get(origin) ?? new Set();
+  for (const c of list) set.add(c.split(";")[0].trim());
+  siteCookies.set(origin, set);
+}
+
 let inFlight = 0;
 async function sandboxFetch(input, init = {}) {
   const url = new URL(String(input));
@@ -95,16 +125,23 @@ async function sandboxFetch(input, init = {}) {
   if (url.protocol !== "https:" || !hosts.includes(origin)) refuse(`${origin} is not in allowed_hosts`);
   const headers = v11 ? headersOf(init.headers) : init.headers;
   try { checkSecrets(origin, url.href, headers, init.body); } catch (e) { refuse(e.message); }
+  if (v11) cookieRule(origin, headers, entry);
   if (inFlight >= LIMITS.fetchAtOnce) throw new TypeError("fetch refused: too many at once");
   inFlight++;
   try {
     const manual = v11 && init.redirect === "manual";
     let res = await fetch(url, { ...init, headers, credentials: "omit", redirect: "manual" });
+    if (v11) rememberCookies(origin, res);
     // Like the app: each redirect is checked against allowed_hosts again.
     for (let hops = 0; !manual && res.status >= 300 && res.status < 400 && res.headers.get("location"); hops++) {
       const next = new URL(res.headers.get("location"), url);
       if (hops >= 5 || !hosts.includes(originOf(next))) refuse(`redirect to ${originOf(next)}`);
-      res = await fetch(next, { ...init, credentials: "omit", redirect: "manual" });
+      // Each hop is its own site: secrets and cookies are checked again.
+      const hop = { ...headers };
+      try { checkSecrets(originOf(next), next.href, hop); } catch (e) { refuse(e.message); }
+      if (v11) cookieRule(originOf(next), hop, entry);
+      res = await fetch(next, { ...init, headers: hop, credentials: "omit", redirect: "manual" });
+      if (v11) rememberCookies(originOf(next), res);
     }
     const body = await res.arrayBuffer();
     if (body.byteLength > LIMITS.fetchAnswer) refuse("answer over 50 MB");
@@ -133,6 +170,7 @@ function makeWebSocket() {
       if ([...sockets].filter((s) => s.readyState < 2).length >= LIMITS.wsAtOnce) refuse("too many open at once");
       const headers = headersOf(options.headers);
       try { checkSecrets(origin, url.href, headers); } catch (e) { refuse(e.message); }
+      cookieRule(origin, headers, entry);
       this.onopen = this.onmessage = this.onerror = this.onclose = null;
       this.binaryType = "arraybuffer";
       const ws = new Native(url, { protocols: protocols ?? [], headers });
@@ -251,4 +289,4 @@ if (toolName) {
 }
 for (const s of sockets) s.close(1001, "switched off");
 console.log("\nConnections tried (the app's activity list):");
-for (const a of activity) console.log(`  ${a.at}  ${a.kind.padEnd(9)} ${a.host}  ${a.result}${a.received !== undefined ? `  in ${a.received} B` : ""}${a.sent ? `  out ${a.sent} B` : ""}`);
+for (const a of activity) console.log(`  ${a.at}  ${a.kind.padEnd(9)} ${a.host}  ${a.result}${a.received !== undefined ? `  in ${a.received} B` : ""}${a.sent ? `  out ${a.sent} B` : ""}${a.note ? `  (${a.note})` : ""}`);
