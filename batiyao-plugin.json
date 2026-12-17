@@ -1,8 +1,8 @@
 {
-  "batiyao_plugin": "1.0",
+  "batiyao_plugin": "1.1",
   "name": "wiki-summary",
   "display_name": "Wikipedia summary",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Looks up the short summary of a Wikipedia article. The sample plugin for developer.batiyao.com/ai-plugins.",
   "author": {
     "name": "Batiyao",
@@ -43,5 +43,8 @@
   "allowed_hosts": [
     "https://en.wikipedia.org"
   ],
+  "host_purposes": {
+    "https://en.wikipedia.org": "Reads the summary of the article you ask about."
+  },
   "capabilities": []
 }
