@@ -161,6 +161,8 @@ function makeWebSocket() {
     constructor(address, protocols, options = {}) {
       super();
       const url = new URL(String(address));
+      // As browsers do: https:// means wss://. ws:// is refused below.
+      if (url.protocol === "https:") url.protocol = "wss:";
       const origin = originOf(url);
       const entry = { kind: "websocket", host: origin, at: new Date().toISOString(), result: "allowed", received: 0, sent: 0 };
       activity.push(entry);
@@ -172,7 +174,8 @@ function makeWebSocket() {
       try { checkSecrets(origin, url.href, headers); } catch (e) { refuse(e.message); }
       cookieRule(origin, headers, entry);
       this.onopen = this.onmessage = this.onerror = this.onclose = null;
-      this.binaryType = "arraybuffer";
+      // The browser's default, as on the phone. Set "arraybuffer" if you want it.
+      this.binaryType = "blob";
       const ws = new Native(url, { protocols: protocols ?? [], headers });
       ws.binaryType = "arraybuffer";
       this._ws = ws; this._entry = entry;
@@ -186,13 +189,14 @@ function makeWebSocket() {
         const size = typeof e.data === "string" ? Buffer.byteLength(e.data) : e.data.byteLength;
         entry.received += size;
         if (size > LIMITS.wsMessage) { this.close(1009, "message too big"); return; }
-        fire("message", new MessageEvent("message", { data: e.data }));
+        const data = typeof e.data === "string" || this.binaryType === "arraybuffer" ? e.data : new Blob([e.data]);
+        fire("message", new MessageEvent("message", { data }));
       };
       ws.onerror = () => fire("error", new Event("error"));
       ws.onclose = (e) => {
         clearTimeout(idle); sockets.delete(this);
         const ev = new Event("close");
-        Object.assign(ev, { code: e.code, reason: e.reason, wasClean: e.wasClean, status: e.code === 1006 ? 0 : undefined });
+        Object.assign(ev, { code: this._closeCode ?? e.code, reason: this._closeReason ?? e.reason, wasClean: e.wasClean, status: e.code === 1006 ? 0 : undefined });
         fire("close", ev);
       };
     }
@@ -203,12 +207,21 @@ function makeWebSocket() {
     send(data) {
       const size = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength ?? data.size;
       if (size > LIMITS.wsMessage) { this.close(1009, "message too big"); return; }
+      // As the app: a secret meant for another host closes the socket (1008).
+      const text = typeof data === "string" ? data : ArrayBuffer.isView(data) || data instanceof ArrayBuffer ? Buffer.from(data.buffer ?? data).toString("latin1") : "";
+      try { checkSecrets(this._entry.host, text); } catch (e) {
+        this._entry.result = "refused: " + e.message;
+        this.close(1008, "policy");
+        return;
+      }
       this._entry.sent += size;
       this._ws.send(data);
     }
     // A client may only send 1000 or 3000–4999; the limits' 1008/1009 and
     // switching off (1001) close with 1000 on the wire.
     close(code, reason) {
+      // The plugin is told the real reason (1008, 1009, 1001); the wire gets 1000.
+      if (code !== undefined) { this._closeCode = code; this._closeReason = reason; }
       const wire = code === undefined || code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
       this._ws.close(wire, reason);
     }
