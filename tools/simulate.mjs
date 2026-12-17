@@ -30,8 +30,9 @@ const TYPES = [".js", ".mjs", ".wasm", ".json", ".txt", ".md", ".png"];
 const fail = (why) => { console.error("Refused: " + why); process.exit(1); };
 const m = JSON.parse(readFileSync(join(dir, "batiyao-plugin.json"), "utf8"));
 
-if (!["1.0", "1.1"].includes(m.batiyao_plugin)) fail('batiyao_plugin must be "1.0" or "1.1"');
-const v11 = m.batiyao_plugin === "1.1";
+if (!["1.0", "1.1", "1.2"].includes(m.batiyao_plugin)) fail('batiyao_plugin must be "1.0", "1.1" or "1.2"');
+const v11 = m.batiyao_plugin !== "1.0";
+const v12 = m.batiyao_plugin === "1.2";
 if (!/^[a-z0-9-]{3,40}$/.test(m.name ?? "")) fail("name: 3 to 40 lowercase letters, digits and -");
 if (!m.display_name || m.display_name.length > 40) fail("display_name: 1 to 40 characters");
 if (!m.description || m.description.length > 300) fail("description: 1 to 300 characters");
@@ -55,6 +56,42 @@ for (const [key, c] of Object.entries(m.user_config ?? {})) {
   if (c.required && (config[key] === undefined || config[key] === "")) {
     fail(`${m.display_name} needs ${c.title ?? key} first (set it in BATIYAO_PLUGIN_CONFIG)`);
   }
+}
+// 1.2 sign-ins. The simulator doesn't open a browser: give it tokens with
+// BATIYAO_PLUGIN_SIGN_IN='{"<id>":"<access token>"}' to act signed in.
+const signIns = new Map();
+const tokens = JSON.parse(process.env.BATIYAO_PLUGIN_SIGN_IN ?? "{}");
+if (m.sign_in !== undefined && !v12) fail('sign_in needs "batiyao_plugin": "1.2"');
+for (const si of m.sign_in ?? []) {
+  if (!/^[a-z0-9-]{2,20}$/.test(si.id ?? "")) fail("sign_in.id: 2 to 20 lowercase letters, digits and -");
+  if (signIns.has(si.id)) fail(`sign_in.id "${si.id}" is used twice`);
+  if (!si.title || si.title.length > 40) fail(`sign_in ${si.id}: title of at most 40 characters`);
+  if (!/^https:\/\//.test(si.authorization_endpoint ?? "")) fail(`sign_in ${si.id}: authorization_endpoint must be https`);
+  const tokenAt = new URL(si.token_endpoint ?? "x:");
+  if (tokenAt.protocol !== "https:" || !hosts.includes(originOf(tokenAt))) fail(`sign_in ${si.id}: token_endpoint's origin must be in allowed_hosts`);
+  if (!si.client_id) fail(`sign_in ${si.id}: client_id`);
+  if (!Array.isArray(si.sent_to) || !si.sent_to.length || si.sent_to.some((o) => !hosts.includes(o))) fail(`sign_in ${si.id}: sent_to must list allowed_hosts`);
+  signIns.set(si.id, { ...si, token: tokens[si.id] ?? null });
+}
+// Fills in {{sign_in:<id>}} for a request to `origin`, or refuses.
+function fillSignIns(origin, text) {
+  return text.replace(/\{\{sign_in:([a-z0-9-]+)\}\}/g, (_, id) => {
+    const si = signIns.get(id);
+    if (!si) throw new TypeError(`no sign-in "${id}" in the manifest`);
+    if (!si.sent_to.includes(origin)) throw new TypeError(`sign-in "${id}" may not be sent to ${origin}`);
+    if (!si.token) throw new TypeError(`not signed in: ${id}`);
+    return si.token;
+  });
+}
+function fillRequest(origin, url, headers, entry) {
+  if (!v12) return url;
+  const used = new Set();
+  const note = (t) => { for (const [, id] of t.matchAll(/\{\{sign_in:([a-z0-9-]+)\}\}/g)) used.add(id); };
+  note(url.href); for (const v of Object.values(headers)) note(v);
+  const filled = new URL(fillSignIns(origin, url.href));
+  for (const k of Object.keys(headers)) headers[k] = fillSignIns(origin, headers[k]);
+  if (used.size) entry.note = `sign-in used: ${[...used].join(", ")}`;
+  return filled;
 }
 const secrets = []; // [value, origins it may go to]
 if (v11) {
@@ -132,18 +169,24 @@ async function sandboxFetch(input, init = {}) {
   const headers = v11 ? headersOf(init.headers) : init.headers;
   try { checkSecrets(origin, url.href, headers, init.body); } catch (e) { refuse(e.message); }
   if (v11) cookieRule(origin, headers, entry);
+  let target = url;
+  try { target = fillRequest(origin, url, headers, entry); } catch (e) { refuse(e.message); }
   if (inFlight >= LIMITS.fetchAtOnce) throw new TypeError("fetch refused: too many at once");
   inFlight++;
   try {
     const manual = v11 && init.redirect === "manual";
-    let res = await fetch(url, { ...init, headers, credentials: "omit", redirect: "manual" });
+    let res = await fetch(target, { ...init, headers, credentials: "omit", redirect: "manual" });
     if (v11) rememberCookies(origin, res);
     // Like the app: each redirect is checked against allowed_hosts again.
     for (let hops = 0; !manual && res.status >= 300 && res.status < 400 && res.headers.get("location"); hops++) {
       const next = new URL(res.headers.get("location"), url);
       if (hops >= 5 || !hosts.includes(originOf(next))) refuse(`redirect to ${originOf(next)}`);
       // Each hop is its own site: secrets and cookies are checked again.
+      // A filled-in sign-in token is checked against the next site too.
       const hop = { ...headers };
+      for (const si of signIns.values()) {
+        if (si.token && !si.sent_to.includes(originOf(next)) && (Object.values(hop).some((v) => v.includes(si.token)) || next.href.includes(si.token))) refuse(`sign-in "${si.id}" may not be sent to ${originOf(next)}`);
+      }
       try { checkSecrets(originOf(next), next.href, hop); } catch (e) { refuse(e.message); }
       if (v11) cookieRule(originOf(next), hop, entry);
       res = await fetch(next, { ...init, headers: hop, credentials: "omit", redirect: "manual" });
@@ -179,10 +222,12 @@ function makeWebSocket() {
       const headers = headersOf(options.headers);
       try { checkSecrets(origin, url.href, headers); } catch (e) { refuse(e.message); }
       cookieRule(origin, headers, entry);
+      let target = url;
+      try { target = fillRequest(origin, url, headers, entry); } catch (e) { refuse(e.message); }
       this.onopen = this.onmessage = this.onerror = this.onclose = null;
       // The browser's default, as on the phone. Set "arraybuffer" if you want it.
       this.binaryType = "blob";
-      const ws = new Native(url, { protocols: protocols ?? [], headers });
+      const ws = new Native(target, { protocols: protocols ?? [], headers });
       ws.binaryType = "arraybuffer";
       this._ws = ws; this._entry = entry;
       sockets.add(this);
@@ -252,6 +297,16 @@ const storage = {
 let handler = null;
 let onProgress = () => {};
 const plugin = { serve: (h) => { handler = h; }, config };
+if (v12) {
+  plugin.signIn = async (id) => {
+    const si = signIns.get(id);
+    if (!si) throw new Error(`no sign-in "${id}" in the manifest`);
+    activity.push({ kind: "sign-in", host: originOf(new URL(si.authorization_endpoint)), at: new Date().toISOString(), result: si.token ? "signed in" : "not signed in (set BATIYAO_PLUGIN_SIGN_IN)" });
+    return Boolean(si.token);
+  };
+  plugin.signedIn = async (id) => Boolean(signIns.get(id)?.token);
+  plugin.signOut = async (id) => { const si = signIns.get(id); if (si) si.token = null; };
+}
 if (v11) {
   plugin.storage = storage;
   plugin.notify = (n) => {

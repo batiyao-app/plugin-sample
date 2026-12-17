@@ -40,6 +40,8 @@ your `tools/call`. Settings from `user_config` come from the
 every connection the plugin tried, allowed or refused, as the app's activity
 list shows it. It is a helper: the app's own checks are the ones that count.
 
+Spec 1.2 sign-ins run with tokens you give it in `BATIYAO_PLUGIN_SIGN_IN` (`{"<id>":"<access token>"}`); it doesn't open a browser.
+
 Spec 1.1 plugins (WebSocket, `batiyao.plugin.storage`, `notify`, progress,
 `sent_to` for secret settings) run too; WebSocket needs Node.js 22, or
 `node --experimental-websocket` on Node.js 20.
