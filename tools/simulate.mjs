@@ -50,6 +50,12 @@ for (const h of hosts) {
   if (/(^|\.)batiyao\.com$|^localhost$|^\d+\.\d+\.\d+\.\d+$|^\[/.test(u.hostname)) fail(`allowed_hosts: "${h}" isn't allowed`);
 }
 const config = Object.freeze(JSON.parse(process.env.BATIYAO_PLUGIN_CONFIG ?? "{}"));
+// As the app: a required setting is never missing while the plugin runs.
+for (const [key, c] of Object.entries(m.user_config ?? {})) {
+  if (c.required && (config[key] === undefined || config[key] === "")) {
+    fail(`${m.display_name} needs ${c.title ?? key} first (set it in BATIYAO_PLUGIN_CONFIG)`);
+  }
+}
 const secrets = []; // [value, origins it may go to]
 if (v11) {
   const purposes = m.host_purposes ?? {};
