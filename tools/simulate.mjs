@@ -13,7 +13,8 @@
 // list shows it.
 // It is a helper, not the app: the app's checks are the ones that count.
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync, mkdtempSync, openSync, writeSync, closeSync, rmSync, readSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
 import vm from "node:vm";
 
@@ -30,9 +31,12 @@ const TYPES = [".js", ".mjs", ".wasm", ".json", ".txt", ".md", ".png"];
 const fail = (why) => { console.error("Refused: " + why); process.exit(1); };
 const m = JSON.parse(readFileSync(join(dir, "batiyao-plugin.json"), "utf8"));
 
-if (!["1.0", "1.1", "1.2"].includes(m.batiyao_plugin)) fail('batiyao_plugin must be "1.0", "1.1" or "1.2"');
-const v11 = m.batiyao_plugin !== "1.0";
-const v12 = m.batiyao_plugin === "1.2";
+const VERSIONS = ["1.0", "1.1", "1.2", "1.3"];
+if (!VERSIONS.includes(m.batiyao_plugin)) fail('batiyao_plugin must be "1.0", "1.1", "1.2" or "1.3"');
+const at = (v) => VERSIONS.indexOf(m.batiyao_plugin) >= VERSIONS.indexOf(v);
+const v11 = at("1.1");
+const v12 = at("1.2");
+const v13 = at("1.3");
 if (!/^[a-z0-9-]{3,40}$/.test(m.name ?? "")) fail("name: 3 to 40 lowercase letters, digits and -");
 if (!m.display_name || m.display_name.length > 40) fail("display_name: 1 to 40 characters");
 if (!m.description || m.description.length > 300) fail("description: 1 to 300 characters");
@@ -361,9 +365,73 @@ const storage = {
   async keys() { if (!m.storage) throw new Error("storage isn't declared"); return [...store.keys()]; },
 };
 
+// Spec 1.3: files handed to the app. Written to a temporary folder here.
+const OUT = { file: 100 << 20, perCall: 200 << 20, count: 10 };
+const KINDS = ["image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/quicktime", "video/webm",
+  "audio/mpeg", "audio/mp4", "audio/aac", "audio/wav", "audio/ogg", "application/pdf", "text/plain"];
+const outDir = v13 ? mkdtempSync(join(tmpdir(), "batiyao-plugin-files-")) : null;
+const handed = new Map(); // uri -> {path, mimeType, name, size}
+let handedBytes = 0;
+function sniff(path) {
+  const b = Buffer.alloc(16); const fd = openSync(path, "r"); readSync(fd, b, 0, 16, 0); closeSync(fd);
+  const h = b.toString("latin1");
+  if (b[0] === 0xff && b[1] === 0xd8) return "image/jpeg";
+  if (h.startsWith("\x89PNG")) return "image/png";
+  if (h.startsWith("GIF8")) return "image/gif";
+  if (h.startsWith("RIFF") && h.slice(8, 12) === "WEBP") return "image/webp";
+  if (h.startsWith("RIFF") && h.slice(8, 12) === "WAVE") return "audio/wav";
+  if (h.slice(4, 8) === "ftyp") return h.slice(8, 11) === "M4A" ? "audio/mp4" : h.slice(8, 10) === "qt" ? "video/quicktime" : "video/mp4";
+  if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return "video/webm";
+  if (h.startsWith("ID3") || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0)) return (b[1] & 0x06) === 0 ? "audio/aac" : "audio/mpeg";
+  if (h.startsWith("OggS")) return "audio/ogg";
+  if (h.startsWith("%PDF")) return "application/pdf";
+  return "text/plain";
+}
+const sameFamily = (a, b) => a === b || (a.startsWith("video/") && b.startsWith("video/")) || (a.startsWith("audio/") && b.startsWith("audio/"));
+function openFile({ mimeType, name } = {}) {
+  if (!KINDS.includes(mimeType)) throw new TypeError(`files: "${mimeType}" isn't a kind the app takes`);
+  if (handed.size >= OUT.count) throw new TypeError("files: too many in one call");
+  const uri = "batiyao-file:" + crypto.randomUUID();
+  const path = join(outDir, uri.slice(13));
+  const fd = openSync(path, "w");
+  let size = 0, done = false;
+  const toBytes = (c) => c instanceof ArrayBuffer ? new Uint8Array(c) : ArrayBuffer.isView(c) ? new Uint8Array(c.buffer, c.byteOffset, c.byteLength) : null;
+  return {
+    async write(chunk) {
+      if (done) throw new TypeError("files: already closed");
+      const bytes = chunk instanceof Blob ? new Uint8Array(await chunk.arrayBuffer()) : toBytes(chunk);
+      if (!bytes) throw new TypeError("files: write takes an ArrayBuffer, a typed array or a Blob");
+      if (size + bytes.length > OUT.file || handedBytes + size + bytes.length > OUT.perCall) { this.abort(); throw new TypeError("files: over the size limit"); }
+      writeSync(fd, bytes); size += bytes.length;
+    },
+    async close() {
+      if (done) throw new TypeError("files: already closed");
+      done = true; closeSync(fd);
+      const real = sniff(path);
+      if (!sameFamily(real, mimeType)) { rmSync(path); throw new TypeError(`files: the bytes are ${real}, not ${mimeType}`); }
+      handedBytes += size;
+      handed.set(uri, { path, mimeType, name, size });
+      activity.push({ kind: "file", host: name ?? "(no name)", at: new Date().toISOString(), result: `handed over, ${mimeType}`, received: size });
+      return uri;
+    },
+    abort() { if (!done) { done = true; closeSync(fd); rmSync(path, { force: true }); } },
+  };
+}
+async function putFile(data, meta) {
+  const f = openFile(meta);
+  try {
+    if (data && typeof data.getReader === "function") {
+      const r = data.getReader();
+      for (;;) { const { value, done } = await r.read(); if (done) break; await f.write(value); }
+    } else await f.write(data);
+    return await f.close();
+  } catch (e) { f.abort(); throw e; }
+}
+
 let handler = null;
 let onProgress = () => {};
 const plugin = { serve: (h) => { handler = h; }, config };
+if (v13) plugin.files = { put: putFile, open: async (meta) => openFile(meta) };
 if (v12) {
   plugin.signIn = async (id) => {
     const si = signIns.get(id);
@@ -427,6 +495,20 @@ if (list.result.tools.map((t) => t.name).sort().join() !== declared) fail("tools
 if (toolName) {
   const call = await send("tools/call", { name: toolName, arguments: toolArgs, _meta: { progressToken: "sim-1" } });
   console.log("tools/call →", JSON.stringify(call.result ?? call.error, null, 2));
+  if (v13) {
+    // Files named in the answer are the person's; any other is deleted.
+    const named = new Set();
+    for (const c of call.result?.content ?? []) {
+      if (c.type === "resource_link" && String(c.uri).startsWith("batiyao-file:")) {
+        if (!handed.has(c.uri)) fail(`answer names ${c.uri}, which this call didn't hand over`);
+        named.add(c.uri);
+      }
+    }
+    for (const [uri, f] of handed) {
+      if (named.has(uri)) console.log(`[file for the person] ${f.name ?? ""} ${f.mimeType} ${f.size} B → ${f.path}`);
+      else { rmSync(f.path, { force: true }); console.log(`[file deleted, not in the answer] ${f.name ?? uri}`); }
+    }
+  }
   const made = m.tools.find((t) => t.name === toolName);
   if (made && MAKER.test(made.name) && call.result && !call.result.isError) {
     const sc = call.result.structuredContent ?? {};
