@@ -36,8 +36,13 @@ The simulator checks the manifest's main rules, runs the entry point in a
 sandbox that has only what the spec gives a plugin (`fetch` to
 `allowed_hosts`, `batiyao.plugin`), and sends `initialize`, `tools/list` and
 your `tools/call`. Settings from `user_config` come from the
-`BATIYAO_PLUGIN_CONFIG` environment variable, as JSON. It is a helper: the
-app's own checks are the ones that count.
+`BATIYAO_PLUGIN_CONFIG` environment variable, as JSON. At the end it lists
+every connection the plugin tried, allowed or refused, as the app's activity
+list shows it. It is a helper: the app's own checks are the ones that count.
+
+Spec 1.1 plugins (WebSocket, `batiyao.plugin.storage`, `notify`, progress,
+`sent_to` for secret settings) run too; WebSocket needs Node.js 22, or
+`node --experimental-websocket` on Node.js 20.
 
 ## Privacy
 
