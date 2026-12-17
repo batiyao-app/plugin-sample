@@ -10,6 +10,7 @@ tool, and keep the shape.
 
 ```
 batiyao-plugin.json   the manifest
+icon.png              the logo (required: a square PNG, 256–1024 px)
 dist/plugin.js        the entry point (plain JavaScript, no dependencies)
 tools/simulate.mjs    runs a plugin on your computer, roughly as the app does
 ```

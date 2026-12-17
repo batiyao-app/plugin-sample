@@ -2,28 +2,46 @@
   "batiyao_plugin": "1.0",
   "name": "wiki-summary",
   "display_name": "Wikipedia summary",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Looks up the short summary of a Wikipedia article. The sample plugin for developer.batiyao.com/ai-plugins.",
-  "author": { "name": "Batiyao", "url": "https://developer.batiyao.com" },
+  "author": {
+    "name": "Batiyao",
+    "url": "https://developer.batiyao.com"
+  },
+  "icon": "icon.png",
   "repository": "https://github.com/batiyao-app/plugin-sample",
   "license": "MIT",
   "privacy_policy": "https://github.com/batiyao-app/plugin-sample#privacy",
   "age_rating": "4+",
   "entry_point": "dist/plugin.js",
-  "files": ["dist/plugin.js"],
+  "files": [
+    "dist/plugin.js"
+  ],
   "tools": [
     {
       "name": "wiki_summary",
       "description": "Get the short summary of an English Wikipedia article, by its title.",
       "inputSchema": {
         "type": "object",
-        "properties": { "title": { "type": "string", "description": "The article's title, e.g. \"Taj Mahal\"" } },
-        "required": ["title"]
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "The article's title, e.g. \"Taj Mahal\""
+          }
+        },
+        "required": [
+          "title"
+        ]
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
     }
   ],
   "user_config": {},
-  "allowed_hosts": ["https://en.wikipedia.org"],
+  "allowed_hosts": [
+    "https://en.wikipedia.org"
+  ],
   "capabilities": []
 }

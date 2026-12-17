@@ -104,6 +104,17 @@ if (v11) {
     if (typeof config[key] === "string" && config[key]) secrets.push([config[key], c.sent_to, key]);
   }
 }
+// The logo is required (owner): a real, square PNG of 256–1024 pixels, at most 256 KB.
+if (!m.icon) fail("icon: every plugin needs a clear logo (a square PNG)");
+{
+  const png = readFileSync(join(dir, m.icon));
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (png.length < 24 || sig.some((b, i) => png[i] !== b)) fail(`icon: "${m.icon}" is not a PNG`);
+  const w = png.readUInt32BE(16), h = png.readUInt32BE(20);
+  if (w !== h) fail(`icon: ${w}×${h} is not square`);
+  if (w < 256 || w > 1024) fail(`icon: ${w}×${h}; use 256 to 1024 pixels (512 is best)`);
+  if (png.length > 256 << 10) fail("icon: more than 256 KB");
+}
 let total = 0;
 for (const f of m.files) {
   if (!TYPES.includes(extname(f))) fail(`files: "${f}" isn't an allowed type`);
