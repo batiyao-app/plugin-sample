@@ -388,7 +388,9 @@ function sniff(path) {
   return "text/plain";
 }
 const sameFamily = (a, b) => a === b || (a.startsWith("video/") && b.startsWith("video/")) || (a.startsWith("audio/") && b.startsWith("audio/"));
+let inCall = false;
 function openFile({ mimeType, name } = {}) {
+  if (!inCall) throw new TypeError("files: only while answering a tools/call");
   if (!KINDS.includes(mimeType)) throw new TypeError(`files: "${mimeType}" isn't a kind the app takes`);
   if (handed.size >= OUT.count) throw new TypeError("files: too many in one call");
   const uri = "batiyao-file:" + crypto.randomUUID();
@@ -493,17 +495,23 @@ console.log("tools/list →", list.result.tools.map((t) => t.name).join(", "));
 const declared = m.tools.map((t) => t.name).sort().join();
 if (list.result.tools.map((t) => t.name).sort().join() !== declared) fail("tools/list doesn't match the manifest's tools");
 if (toolName) {
+  inCall = true;
   const call = await send("tools/call", { name: toolName, arguments: toolArgs, _meta: { progressToken: "sim-1" } });
+  inCall = false;
+  // As the app: a link to a file this call didn't hand over is dropped.
+  const named = new Set();
+  if (v13 && call.result?.content) {
+    call.result.content = call.result.content.filter((c) => {
+      if (c.type !== "resource_link" || !String(c.uri).startsWith("batiyao-file:")) return true;
+      if (handed.has(c.uri)) { named.add(c.uri); return true; }
+      console.log(`[plugin log] link dropped: ${c.uri} wasn't handed over in this call`);
+      return false;
+    });
+  }
   console.log("tools/call →", JSON.stringify(call.result ?? call.error, null, 2));
   if (v13) {
     // Files named in the answer are the person's; any other is deleted.
-    const named = new Set();
-    for (const c of call.result?.content ?? []) {
-      if (c.type === "resource_link" && String(c.uri).startsWith("batiyao-file:")) {
-        if (!handed.has(c.uri)) fail(`answer names ${c.uri}, which this call didn't hand over`);
-        named.add(c.uri);
-      }
-    }
+
     for (const [uri, f] of handed) {
       if (named.has(uri)) console.log(`[file for the person] ${f.name ?? ""} ${f.mimeType} ${f.size} B → ${f.path}`);
       else { rmSync(f.path, { force: true }); console.log(`[file deleted, not in the answer] ${f.name ?? uri}`); }
