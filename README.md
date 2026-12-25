@@ -12,7 +12,7 @@ tool, and keep the shape.
 batiyao-plugin.json   the manifest
 icon.png              the logo (required: a square PNG, 256–1024 px)
 dist/plugin.js        the entry point (plain JavaScript, no dependencies)
-tools/simulate.mjs    runs a plugin on your computer, roughly as the app does
+tools/simulate.mjs    runs a plugin on your computer, as the app does
 ```
 
 ## Add it in Batiyao
@@ -33,19 +33,29 @@ Needs Node.js 20 or later.
 node tools/simulate.mjs . wiki_summary '{"title":"Taj Mahal"}'
 ```
 
-The simulator checks the manifest's main rules, runs the entry point in a
-sandbox that has only what the spec gives a plugin (`fetch` to
-`allowed_hosts`, `batiyao.plugin`), and sends `initialize`, `tools/list` and
-your `tools/call`. Settings from `user_config` come from the
-`BATIYAO_PLUGIN_CONFIG` environment variable, as JSON. At the end it lists
-every connection the plugin tried, allowed or refused, as the app's activity
-list shows it. It is a helper: the app's own checks are the ones that count.
+The simulator checks the manifest, runs the entry point in a sandbox with
+exactly what the spec's closed list gives a plugin, and sends `initialize`,
+`tools/list` and your `tools/call`. Leave the tool out to check the manifest
+and the start only. At the end it lists every connection the plugin tried,
+allowed or refused, as the app's activity list shows it. It is a helper: the
+app's own checks are the ones that count.
 
-Spec 1.2 sign-ins run with tokens you give it in `BATIYAO_PLUGIN_SIGN_IN` (`{"<id>":"<access token>"}`); it doesn't open a browser.
+- **Requests go out as the app sends them:** your headers and nothing else.
+  Some sites refuse a request without a `User-Agent`, so set one if yours
+  does. Wikipedia does, which is why this sample sends one.
+- **Settings** from `user_config`: `BATIYAO_PLUGIN_CONFIG`, as JSON.
+- **Sign-ins (1.2):** give it tokens in `BATIYAO_PLUGIN_SIGN_IN`
+  (`{"<id>":"<access token>"}`). It doesn't open a browser.
+- **A file input:** write `"@photo.jpg"` as its value to send that file.
+- **Files handed over (1.3)** are written to a temporary folder it names.
 
-Spec 1.1 plugins (WebSocket, `batiyao.plugin.storage`, `notify`, progress,
-`sent_to` for secret settings) run too; WebSocket needs Node.js 22, or
-`node --experimental-websocket` on Node.js 20.
+## The self-check
+
+The [`self-check`](https://github.com/batiyao-app/plugin-sample/tree/self-check)
+branch is a second plugin that tests the place it runs in: whether a phone or
+computer gives plugins everything the spec promises. Add it with
+`https://github.com/batiyao-app/plugin-sample/tree/self-check-1.0.0` and ask
+Batiyao AI to run the self-check.
 
 ## Privacy
 

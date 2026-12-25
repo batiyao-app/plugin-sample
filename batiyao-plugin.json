@@ -2,7 +2,7 @@
   "batiyao_plugin": "1.1",
   "name": "wiki-summary",
   "display_name": "Wikipedia summary",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Looks up the short summary of a Wikipedia article. The sample plugin for developer.batiyao.com/ai-plugins.",
   "author": {
     "name": "Batiyao",

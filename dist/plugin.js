@@ -4,7 +4,7 @@
 
 const manifest = {
   name: "wiki-summary",
-  version: "1.1.0",
+  version: "1.1.1",
 };
 
 const tools = [
@@ -28,7 +28,9 @@ async function wikiSummary(args) {
   const url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + encodeURIComponent(title.replace(/ /g, "_"));
   let res;
   try {
-    res = await fetch(url, { headers: { Accept: "application/json" } });
+    // Batiyao adds no headers of its own, and Wikipedia refuses a request
+    // that doesn't say who is asking.
+    res = await fetch(url, { headers: { Accept: "application/json", "User-Agent": "wiki-summary/1.1.1 (https://github.com/batiyao-app/plugin-sample)" } });
   } catch {
     return text("Couldn't reach Wikipedia. Try again in a moment.", true);
   }

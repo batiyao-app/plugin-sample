@@ -1,34 +1,57 @@
 #!/usr/bin/env node
-// Runs a Batiyao AI plugin on a computer the way the app runs it on a phone,
-// near enough to test with: the manifest's main rules, a sandbox with only
-// what the spec gives (fetch to allowed_hosts, batiyao.plugin), and MCP
-// messages one at a time.
+// Runs a Batiyao AI plugin on a computer the way the phone app and the AI
+// Engine run it: the manifest's rules, a sandbox with only what the plugin
+// page's closed list gives ("What the sandbox gives you"), and MCP messages
+// one at a time. A plugin that works here uses nothing the others lack.
 //
 //   node tools/simulate.mjs [plugin folder] [tool name] [JSON arguments]
 //   node tools/simulate.mjs . wiki_summary '{"title":"Taj Mahal"}'
 //
-// Settings from user_config come from BATIYAO_PLUGIN_CONFIG (JSON). Spec 1.1
-// features (WebSocket, storage, notify) need Node.js 22 or later. Every
-// connection the plugin tries is listed at the end, as the app's activity
-// list shows it.
-// It is a helper, not the app: the app's checks are the ones that count.
+// Settings from user_config come from BATIYAO_PLUGIN_CONFIG (JSON). Needs
+// Node.js 20 or later. Every connection the plugin tries is listed at the
+// end, as the app's activity list shows it.
+// It is a helper: the app's and the engine's checks are the ones that count.
 
 import { readFileSync, statSync, mkdtempSync, openSync, writeSync, closeSync, rmSync, readSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import dns from "node:dns/promises";
+import https from "node:https";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import zlib from "node:zlib";
+
+// No eval and no new Function, as in the app: a setting of Node's own, so
+// it starts again with it.
+if (!process.execArgv.includes("--disallow-code-generation-from-strings")) {
+  const flags = ["--disallow-code-generation-from-strings", ...(globalThis.WebSocket ? [] : ["--experimental-websocket", "--no-warnings"])];
+  const run = spawnSync(process.execPath, [...flags, fileURLToPath(import.meta.url), ...process.argv.slice(2)], { stdio: "inherit" });
+  process.exit(run.status ?? 1);
+}
+// Kept for the simulator itself: the plugin's side of the global scope is
+// closed further down.
+const env = process.env;
+const { exit } = process;
+const print = console.log.bind(console);
+const NodeBuffer = Buffer;
+const { setTimeout: later, clearTimeout: unlater } = globalThis;
 
 const dir = process.argv[2] ?? ".";
 const toolName = process.argv[3];
+// "@photo.jpg" as the value of a file input sends that file, as the app does.
 const toolArgs = JSON.parse(process.argv[4] ?? "{}");
 
 const LIMITS = {
   files: 20 << 20, entry: 5 << 20, call: 60_000, callMax: 300_000, fetchAnswer: 50 << 20, fetchAtOnce: 6,
+  fetchSend: 20 << 20, answer: 16 << 20, file: 8 << 20,
   wsAtOnce: 4, wsMessage: 1 << 20, wsIdle: 300_000, storage: 64 << 10,
 };
 const TYPES = [".js", ".mjs", ".wasm", ".json", ".txt", ".md", ".png"];
 
-const fail = (why) => { console.error("Refused: " + why); process.exit(1); };
+const complain = console.error.bind(console);
+const fail = (why) => { complain("Refused: " + why); exit(1); };
 const m = JSON.parse(readFileSync(join(dir, "batiyao-plugin.json"), "utf8"));
 
 const VERSIONS = ["1.0", "1.1", "1.2", "1.3"];
@@ -54,7 +77,7 @@ for (const h of hosts) {
   if (!schemes.includes(u.protocol) || originOf(u) !== h) fail(`allowed_hosts: "${h}" is not an ${schemes.join(" or ")} origin`);
   if (/(^|\.)batiyao\.com$|^localhost$|^\d+\.\d+\.\d+\.\d+$|^\[/.test(u.hostname)) fail(`allowed_hosts: "${h}" isn't allowed`);
 }
-const config = Object.freeze(JSON.parse(process.env.BATIYAO_PLUGIN_CONFIG ?? "{}"));
+const config = Object.freeze(JSON.parse(env.BATIYAO_PLUGIN_CONFIG ?? "{}"));
 // As the app: a required setting is never missing while the plugin runs.
 for (const [key, c] of Object.entries(m.user_config ?? {})) {
   if (c.required && (config[key] === undefined || config[key] === "")) {
@@ -64,7 +87,7 @@ for (const [key, c] of Object.entries(m.user_config ?? {})) {
 // 1.2 sign-ins. The simulator doesn't open a browser: give it tokens with
 // BATIYAO_PLUGIN_SIGN_IN='{"<id>":"<access token>"}' to act signed in.
 const signIns = new Map();
-const tokens = JSON.parse(process.env.BATIYAO_PLUGIN_SIGN_IN ?? "{}");
+const tokens = JSON.parse(env.BATIYAO_PLUGIN_SIGN_IN ?? "{}");
 if (m.sign_in !== undefined && !v12) fail('sign_in needs "batiyao_plugin": "1.2"');
 for (const si of m.sign_in ?? []) {
   if (!/^[a-z0-9-]{2,20}$/.test(si.id ?? "")) fail("sign_in.id: 2 to 20 lowercase letters, digits and -");
@@ -154,6 +177,50 @@ for (const t of m.tools ?? []) {
     if (!out.some((p) => p.endsWith("_id"))) fail(`tool ${t.name}: rule 5, a tool that makes something declares an outputSchema with its <kind>_id`);
   }
 }
+// Marked tools (the page's "On a computer"): a tool that does one of
+// Batiyao's kinds of work may say so in _meta, and a computer's AI Engine
+// can then offer it. The phone ignores the mark. A marked tool has every
+// input its kind needs, by the kind's name; a list of files is one input for
+// each (image, image_2). From https://batiyao.com/spec/ai-engine/v1.
+const KINDS_OF_WORK = {
+  "audio.separate": { needs: "audio stems", also: "", files: "audio" },
+  "audio.speech": { needs: "text voice language", also: "speed", files: "" },
+  "audio.transcribe": { needs: "audio", also: "language", files: "audio" },
+  "audio.voice": { needs: "text voice_sample language", also: "", files: "voice_sample" },
+  "image.edit": { needs: "image prompt", also: "image_2 image_3 image_4 operation mask strength seed", files: "image image_2 image_3 image_4 mask" },
+  "image.generate": { needs: "prompt aspect_ratio", also: "negative_prompt count seed style", files: "" },
+  "music.accompany": { needs: "track instruments prompt", also: "lyrics seed", files: "track" },
+  "music.extend": { needs: "track duration_s", also: "prompt lyrics seed", files: "track" },
+  "music.generate": { needs: "prompt duration_s", also: "lyrics instrumental seed language bpm key time_signature", files: "" },
+  "music.layer": { needs: "track part prompt", also: "lyrics seed", files: "track" },
+  "music.repaint": { needs: "track start_s end_s", also: "prompt lyrics seed", files: "track" },
+  "music.restyle": { needs: "track prompt", also: "keep_vocals strength lyrics seed", files: "track" },
+  "text.generate": { needs: "prompt", also: "language max_tokens", files: "" },
+  "text.transform": { needs: "instruction", also: "text file file_2 file_3 file_4 language max_tokens", files: "file file_2 file_3 file_4" },
+  "video.animate": { needs: "image prompt duration_s", also: "end_image frame seed", files: "image end_image" },
+  "video.generate": { needs: "prompt duration_s aspect_ratio", also: "reference_image reference_image_2 reference_image_3 reference_image_4 seed", files: "reference_image reference_image_2 reference_image_3 reference_image_4" },
+  "video.motion": { needs: "image video prompt", also: "aspect_ratio duration_s seed", files: "image video" },
+  "video.recast": { needs: "image video prompt", also: "who seed", files: "image video" },
+  "video.restyle": { needs: "video prompt", also: "seed", files: "video" },
+  "video.speak": { needs: "image audio prompt", also: "second_audio speakers layout aspect_ratio duration_s seed", files: "image audio second_audio" },
+};
+for (const t of m.tools ?? []) {
+  const mark = t._meta ?? {};
+  const kind = mark["batiyao/kind"];
+  if (kind === undefined) continue;
+  const k = KINDS_OF_WORK[kind];
+  if (!k) fail(`tool ${t.name}: "${kind}" isn't a kind a plugin can offer`);
+  if (!/^[a-z0-9._:/-]{2,80}$/i.test(mark["batiyao/model"] ?? "")) fail(`tool ${t.name}: "batiyao/model" names the model: letters, digits, . _ : / -, 2 to 80 characters`);
+  const host = mark["batiyao/host"];
+  if (host !== undefined && !/^(local|remote|external:[a-z0-9][a-z0-9.-]*)$/.test(host)) fail(`tool ${t.name}: "batiyao/host" is "remote" or "external:<provider>"`);
+  if (hosts.length && (host ?? "local") === "local") fail(`tool ${t.name}: this plugin reaches the internet, so "batiyao/host" must say where the work is done: "external:<provider>", or "remote" for a server of your own`);
+  const props = t.inputSchema?.properties ?? {};
+  const files = k.files.split(" ");
+  const known = [...k.needs.split(" "), ...k.also.split(" ")];
+  for (const n of k.needs.split(" ")) if (!props[n]) fail(`tool ${t.name}: ${kind} needs an input called "${n}"`);
+  for (const n of files) if (props[n] && props[n].contentEncoding !== "base64") fail(`tool ${t.name}: "${n}" must take the file as base64 ("contentEncoding": "base64")`);
+  for (const n of t.inputSchema?.required ?? []) if (!known.includes(n)) fail(`tool ${t.name}: "${n}" is required, but ${kind} has no such input, so Batiyao would never send it`);
+}
 let total = 0;
 for (const f of m.files) {
   if (!TYPES.includes(extname(f))) fail(`files: "${f}" isn't an allowed type`);
@@ -170,13 +237,19 @@ function headersOf(h) {
   for (const [k, v] of new Headers(h ?? {})) if (!OWNED.test(k)) out[k] = v;
   return out;
 }
-// A sensitive setting may reach only the hosts it lists in sent_to.
-function checkSecrets(origin, ...parts) {
-  const text = parts.map((p) => (typeof p === "string" ? p : JSON.stringify(p ?? ""))).join("\n");
+// A sensitive setting may reach only the hosts it lists in sent_to: not in
+// an address, a header, a body or a WebSocket message, as it is or escaped.
+function checkSecrets(origin, words, bytes) {
   for (const [value, to, key] of secrets) {
-    if (!to.includes(origin) && text.includes(value)) throw new TypeError(`setting "${key}" may not be sent to ${origin}`);
+    if (to.includes(origin)) continue;
+    const forms = [value, encodeURIComponent(value)];
+    if (forms.some((f) => words.includes(f) || (bytes && NodeBuffer.from(bytes).includes(f)))) {
+      throw new TypeError(`The setting "${key}" may not be sent to ${bare(origin)}.`);
+    }
   }
 }
+const bare = (origin) => origin.replace(/^[a-z]+:\/\//, "");
+const headerWords = (h) => Object.entries(h).map(([k, v]) => `\n${k}: ${v}`).join("");
 
 // The cookie rule (1.1): a Cookie header goes to a site only if every cookie
 // in it is the person's own for that site (a sensitive setting sent_to it)
@@ -197,69 +270,155 @@ function cookieRule(origin, headers, entry) {
   });
   if (!ok) {
     delete headers[key];
-    entry.note = `cookie not sent: you haven't signed in to ${origin} through this plugin`;
+    entry.note = `cookie not sent: you haven't signed in to ${bare(origin)} through this plugin`;
   }
 }
-function rememberCookies(origin, res) {
-  const list = res.headers.getSetCookie?.() ?? [];
-  if (!list.length) return;
+function rememberCookies(origin, list) {
+  if (!list?.length) return;
   const set = siteCookies.get(origin) ?? new Set();
   for (const c of list) set.add(c.split(";")[0].trim());
   siteCookies.set(origin, set);
 }
 
+// Never this computer, the local network or a private address, checked on
+// the address that is connected to.
+const isPrivate = (() => {
+  const no = new net.BlockList();
+  for (const [a, n] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
+    ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4]]) no.addSubnet(a, n, "ipv4");
+  for (const [a, n] of [["::", 127], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]]) no.addSubnet(a, n, "ipv6");
+  return ({ address, family }) => {
+    const v4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address)?.[1];
+    return v4 ? no.check(v4, "ipv4") : no.check(address, family === 6 ? "ipv6" : "ipv4");
+  };
+})();
+async function publicAddress(host) {
+  let found;
+  try { found = await dns.lookup(host, { all: true }); } catch { throw new TypeError(`${host} doesn't exist.`); }
+  if (!found.length || found.some(isPrivate)) throw new TypeError(`${host} points at a private or local address.`);
+  return found[0];
+}
+// One request over HTTP/1.1 with the plugin's headers and nothing else but
+// what the connection needs: no User-Agent, no Accept.
+async function request(url, method, headers, body, signal) {
+  const at = await publicAddress(url.hostname);
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, { method, agent: false, signal, lookup: (_, o, cb) => (o.all ? cb(null, [at]) : cb(null, at.address, at.family)),
+      headers: { "accept-encoding": "gzip", ...headers, ...(body ? { "content-length": body.length } : {}) } }, (res) => {
+      const parts = []; let n = 0;
+      const zipped = res.headers["content-encoding"] === "gzip" && method !== "HEAD";
+      const from = zipped ? res.pipe(zlib.createGunzip()) : res;
+      from.on("data", (c) => { n += c.length; if (n > LIMITS.fetchAnswer) { req.destroy(); reject(new TypeError("The answer is over 50 MB.")); } else parts.push(c); });
+      from.on("error", reject);
+      from.on("end", () => resolve({ status: res.statusCode, statusText: res.statusMessage, raw: res.rawHeaders, cookies: res.headers["set-cookie"], location: res.headers.location, body: NodeBuffer.concat(parts) }));
+    });
+    req.on("error", (e) => reject(e.name === "AbortError" ? e : new TypeError(`Couldn't reach ${url.hostname}.`)));
+    req.end(body ?? undefined);
+  });
+}
+
+const OWN = "https://plugin.invalid";
+const TYPE_OF = { ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".wasm": "application/wasm",
+  ".json": "application/json; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8", ".png": "image/png" };
+const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 let inFlight = 0;
 async function sandboxFetch(input, init = {}) {
-  const url = new URL(String(input));
-  const origin = originOf(url);
+  init ??= {};
+  const asked = input instanceof Request ? input : null;
+  let url;
+  try { url = new URL(asked ? asked.url : String(input), OWN + "/"); } catch { throw new TypeError("That address is not valid."); }
+  const signal = init.signal ?? asked?.signal ?? undefined;
+  if (signal?.aborted) throw signal.reason;
+  let method = String(init.method ?? asked?.method ?? "GET").toUpperCase();
+  // Its own files, by their path in the repository: fetch("dist/x.wasm").
+  if (url.origin === OWN) {
+    const path = decodeURIComponent(url.pathname.replace(/^\//, ""));
+    if (!m.files.includes(path) || (method !== "GET" && method !== "HEAD")) return new Response(null, { status: 404, statusText: "Not Found" });
+    return new Response(method === "HEAD" ? null : new Uint8Array(readFileSync(join(dir, path))), { status: 200, headers: { "Content-Type": TYPE_OF[extname(path).toLowerCase()] } });
+  }
+  let origin = originOf(url);
   const entry = { kind: "fetch", host: origin, at: new Date().toISOString(), result: "allowed" };
   activity.push(entry);
-  const refuse = (why) => { entry.result = "refused: " + why; throw new TypeError(why); };
+  const refuse = (why) => { entry.result = "refused: " + why; throw new TypeError(why[0].toUpperCase() + why.slice(1).replace(/\.$/, "") + "."); };
   if (url.protocol !== "https:" || !hosts.includes(origin)) refuse(`${origin} is not in allowed_hosts`);
-  const headers = v11 ? headersOf(init.headers) : init.headers;
-  try { checkSecrets(origin, url.href, headers, init.body); } catch (e) { refuse(e.message); }
+  if (inFlight >= LIMITS.fetchAtOnce) refuse(`over ${LIMITS.fetchAtOnce} requests at once`);
+  if (!METHODS.includes(method)) refuse(`${method} is not allowed`);
+  const headers = headersOf(init.headers ?? asked?.headers);
+  let body = null;
+  const given = init.body !== undefined ? init.body : asked && method !== "GET" && method !== "HEAD" ? await asked.arrayBuffer() : null;
+  if (given !== null && given !== undefined) {
+    const r = new Response(given);
+    const type = r.headers.get("Content-Type");
+    if (type && !headers["content-type"]) headers["content-type"] = type;
+    body = NodeBuffer.from(await r.arrayBuffer());
+    if (body.length > LIMITS.fetchSend) refuse("a request is 20 MB at most");
+    if (method === "GET" || method === "HEAD") body = null;
+  }
+  // 1.0: a fixed User-Agent. 1.1: only what the plugin sets.
+  if (!v11) headers["user-agent"] = `Batiyao-AI-plugin/1 (+${m.repository})`;
+  try { checkSecrets(origin, url.href + headerWords(headers), body); } catch (e) { refuse(e.message); }
   if (v11) cookieRule(origin, headers, entry);
   let target = url;
-  try { target = fillRequest(origin, url, headers, entry); } catch (e) { refuse(e.message); }
-  if (inFlight >= LIMITS.fetchAtOnce) throw new TypeError("fetch refused: too many at once");
+  try { target = fillRequest(origin, url, headers, entry); } catch (e) { entry.result = "refused: " + e.message; throw e; }
+  const redirect = v11 ? String(init.redirect ?? (asked?.redirect || "follow")) : "follow";
   inFlight++;
   try {
-    const manual = v11 && init.redirect === "manual";
-    let res = await fetch(target, { ...init, headers, credentials: "omit", redirect: "manual" });
-    if (v11) rememberCookies(origin, res);
-    // Like the app: each redirect is checked against allowed_hosts again.
-    for (let hops = 0; !manual && res.status >= 300 && res.status < 400 && res.headers.get("location"); hops++) {
-      const next = new URL(res.headers.get("location"), url);
-      if (hops >= 5 || !hosts.includes(originOf(next))) refuse(`redirect to ${originOf(next)}`);
-      // Each hop is its own site: secrets and cookies are checked again.
-      // A filled-in sign-in token is checked against the next site too.
-      const hop = { ...headers };
-      for (const si of signIns.values()) {
-        if (si.token && !si.sent_to.includes(originOf(next)) && (Object.values(hop).some((v) => v.includes(si.token)) || next.href.includes(si.token))) refuse(`sign-in "${si.id}" may not be sent to ${originOf(next)}`);
+    for (let hop = 0; ; hop++) {
+      const res = await request(target, method, headers, body, signal);
+      if (v11) rememberCookies(origin, res.cookies);
+      if ([301, 302, 303, 307, 308].includes(res.status) && res.location && redirect !== "manual") {
+        if (redirect === "error") refuse("it redirected, and the plugin said not to");
+        if (hop >= 5) refuse("over 5 redirects");
+        const next = new URL(res.location, target);
+        const to = originOf(next);
+        if (next.protocol !== "https:" || !hosts.includes(to)) refuse(`it redirected to ${to}, which is not in allowed_hosts`);
+        if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) { method = "GET"; body = null; delete headers["content-type"]; }
+        // Each hop is its own site: secrets, sign-ins and cookies again.
+        if (to !== origin) {
+          for (const si of signIns.values()) {
+            if (si.token && !si.sent_to.includes(to) && (next.href + headerWords(headers)).includes(si.token)) refuse(`sign-in "${si.id}" may not be sent to ${bare(to)}`);
+          }
+          try { checkSecrets(to, next.href + headerWords(headers), body); } catch (e) { refuse(e.message); }
+          if (v11) cookieRule(to, headers, entry);
+        }
+        target = next; origin = to;
+        continue;
       }
-      try { checkSecrets(originOf(next), next.href, hop); } catch (e) { refuse(e.message); }
-      if (v11) cookieRule(originOf(next), hop, entry);
-      res = await fetch(next, { ...init, headers: hop, credentials: "omit", redirect: "manual" });
-      if (v11) rememberCookies(originOf(next), res);
+      entry.received = res.body.length;
+      const all = [];
+      for (let i = 0; i < res.raw.length; i += 2) {
+        const cookie = /^set-cookie2?$/i.test(res.raw[i]);
+        // 1.0 never shows a plugin the cookies a site set; 1.1 shows all.
+        if (!cookie || v11) all.push([res.raw[i].toLowerCase(), maskTokens(res.raw[i + 1])]);
+      }
+      const none = method === "HEAD" || [204, 205, 304].includes(res.status);
+      const answer = new Response(none || !res.body.length ? null : new Uint8Array(res.body), { status: res.status, statusText: res.statusText, headers: all.filter(([k]) => !/^set-cookie2?$/.test(k)) });
+      return v11 ? dress(answer, all, maskTokens(target.href), hop > 0) : answer;
     }
-    const body = await res.arrayBuffer();
-    if (body.byteLength > LIMITS.fetchAnswer) refuse("answer over 50 MB");
-    entry.received = body.byteLength;
-    // (1.2) A token the site echoes back is put back as its placeholder.
-    const masked = new Headers();
-    for (const [k, v] of res.headers) masked.append(k, maskTokens(v));
-    return new Response(body, { status: res.status, headers: masked });
   } finally {
     inFlight--;
   }
 }
+// 1.1: every header readable, Set-Cookie included, and where it ended up.
+function dress(res, pairs, url, redirected) {
+  const all = new Headers();
+  for (const [k, v] of pairs) try { all.append(k, v); } catch { /* not a header the browser API takes */ }
+  const clone = res.clone.bind(res);
+  return Object.defineProperties(res, {
+    headers: { value: all, enumerable: true }, url: { value: url, enumerable: true }, redirected: { value: redirected, enumerable: true },
+    clone: { value: () => dress(clone(), pairs, url, redirected) },
+  });
+}
 
+class CloseEvent extends Event {
+  constructor(type, init = {}) { super(type, init); Object.assign(this, { code: init.code ?? 0, reason: init.reason ?? "", wasClean: init.wasClean === true }); }
+}
 // Spec 1.1: WebSocket to wss:// allowed_hosts, headers as for fetch.
 const sockets = new Set();
 class RefusedSocket extends Error {}
 function makeWebSocket() {
   const Native = globalThis.WebSocket;
-  return class PluginWebSocket extends EventTarget {
+  return class WebSocket extends EventTarget {
     static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
     constructor(address, protocols, options = {}) {
       super();
@@ -269,28 +428,31 @@ function makeWebSocket() {
       } catch (e) {
         if (!(e instanceof RefusedSocket)) throw e;
         this._refused = true;
-        setTimeout(() => {
+        later(() => {
           const err = new Event("error"); this.dispatchEvent(err); this.onerror?.(err);
-          const ev = new Event("close");
-          Object.assign(ev, { code: 1006, reason: e.message, wasClean: false, status: 0 });
+          const reason = /^not signed in|sign-in/.test(e.message) ? e.message : "";
+          const ev = Object.assign(new CloseEvent("close", { code: 1006, reason }), { status: 0 });
           this.dispatchEvent(ev); this.onclose?.(ev);
         }, 0);
       }
     }
     _init(address, protocols, options) {
-      const url = new URL(String(address));
+      let url;
+      try { url = new URL(String(address)); } catch { throw new DOMException(`"${address}" is not a valid address.`, "SyntaxError"); }
       // As browsers do: https:// means wss://. ws:// is refused below.
-      if (url.protocol === "https:") url.protocol = "wss:";
+      if (url.protocol === "https:") url = new URL("wss:" + url.href.slice(6));
       const origin = originOf(url);
+      const listed = url.protocol === "wss:" && hosts.includes(origin);
       const entry = { kind: "websocket", host: origin, at: new Date().toISOString(), result: "allowed", received: 0, sent: 0 };
       activity.push(entry);
       // A WebSocket can't throw: a refusal arrives as error, then close 1006 with the reason.
       const refuse = (why) => { entry.result = "refused: " + why; throw new RefusedSocket(why); };
-      if (!Native) refuse("this simulator needs Node.js 22 or later for WebSocket");
-      if (url.protocol !== "wss:" || !hosts.includes(origin)) refuse(`${origin} is not in allowed_hosts`);
+      // An address it may never reach throws at once, as in the app.
+      if (url.protocol !== "wss:") { entry.result = "refused: only wss:// addresses can be reached"; throw new DOMException("Only wss:// addresses can be reached.", "SyntaxError"); }
+      if (!listed) { entry.result = `refused: ${origin} is not in allowed_hosts`; throw new DOMException(`${origin} is not in allowed_hosts.`, "SecurityError"); }
       if ([...sockets].filter((s) => s.readyState < 2).length >= LIMITS.wsAtOnce) refuse("too many open at once");
       const headers = headersOf(options.headers);
-      try { checkSecrets(origin, url.href, headers); } catch (e) { refuse(e.message); }
+      try { checkSecrets(origin, url.href + headerWords(headers)); } catch (e) { refuse(e.message); }
       cookieRule(origin, headers, entry);
       let target = url;
       try { target = fillRequest(origin, url, headers, entry); } catch (e) { refuse(e.message); }
@@ -301,12 +463,12 @@ function makeWebSocket() {
       this._ws = ws; this._entry = entry;
       sockets.add(this);
       const fire = (type, ev) => { this.dispatchEvent(ev); this["on" + type]?.(ev); };
-      let idle;
-      const touch = () => { clearTimeout(idle); idle = setTimeout(() => this.close(1008, "idle"), LIMITS.wsIdle).unref(); };
-      ws.onopen = () => { touch(); fire("open", new Event("open")); };
+      let idle, opened = false;
+      const touch = () => { unlater(idle); idle = later(() => this.close(1008, "idle"), LIMITS.wsIdle).unref(); };
+      ws.onopen = () => { opened = true; touch(); fire("open", new Event("open")); };
       ws.onmessage = (e) => {
         touch();
-        const size = typeof e.data === "string" ? Buffer.byteLength(e.data) : e.data.byteLength;
+        const size = typeof e.data === "string" ? NodeBuffer.byteLength(e.data) : e.data.byteLength;
         entry.received += size;
         if (size > LIMITS.wsMessage) { this.close(1009, "message too big"); return; }
         const data = typeof e.data === "string" || this.binaryType === "arraybuffer" ? e.data : new Blob([e.data]);
@@ -314,9 +476,10 @@ function makeWebSocket() {
       };
       ws.onerror = () => fire("error", new Event("error"));
       ws.onclose = (e) => {
-        clearTimeout(idle); sockets.delete(this);
-        const ev = new Event("close");
-        Object.assign(ev, { code: this._closeCode ?? e.code, reason: this._closeReason ?? e.reason, wasClean: e.wasClean, status: e.code === 1006 ? 0 : undefined });
+        unlater(idle); sockets.delete(this);
+        // Node says 1002 for a connection that never opened; the app says 1006.
+        const code = this._closeCode ?? (opened ? e.code : 1006);
+        const ev = Object.assign(new CloseEvent("close", { code, reason: this._closeReason ?? e.reason, wasClean: opened && e.wasClean }), { status: code === 1006 ? 0 : undefined });
         fire("close", ev);
       };
     }
@@ -326,11 +489,11 @@ function makeWebSocket() {
     get url() { return this._ws?.url ?? ""; }
     send(data) {
       if (this._refused) throw new DOMException("InvalidStateError", "InvalidStateError");
-      const size = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength ?? data.size;
+      const size = typeof data === "string" ? NodeBuffer.byteLength(data) : data.byteLength ?? data.size;
       if (size > LIMITS.wsMessage) { this.close(1009, "message too big"); return; }
       // As the app: a secret meant for another host closes the socket (1008).
-      const text = typeof data === "string" ? data : ArrayBuffer.isView(data) || data instanceof ArrayBuffer ? Buffer.from(data.buffer ?? data).toString("latin1") : "";
-      try { checkSecrets(this._entry.host, text); } catch (e) {
+      const bytes = ArrayBuffer.isView(data) ? NodeBuffer.from(data.buffer, data.byteOffset, data.byteLength) : data instanceof ArrayBuffer ? NodeBuffer.from(data) : null;
+      try { checkSecrets(this._entry.host, bytes ? "" : String(data), bytes); } catch (e) {
         this._entry.result = "refused: " + e.message;
         this.close(1008, "policy");
         return;
@@ -342,6 +505,8 @@ function makeWebSocket() {
     // switching off (1001) close with 1000 on the wire.
     close(code, reason) {
       if (this._refused) return;
+      // The reason reaches the site too, so a secret may not ride in it.
+      try { checkSecrets(this._entry.host, String(reason ?? "")); } catch (e) { this._entry.result = "refused: " + e.message; code = 1008; reason = "policy"; }
       // The plugin is told the real reason (1008, 1009, 1001); the wire gets 1000.
       if (code !== undefined) { this._closeCode = code; this._closeReason = reason; }
       const wire = code === undefined || code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
@@ -352,14 +517,14 @@ function makeWebSocket() {
 
 // Spec 1.1: the plugin's own small store, here in memory only.
 const store = new Map();
-const storeSize = () => [...store].reduce((n, [k, v]) => n + k.length + v.length, 0);
+const storeSize = () => [...store].reduce((n, [k, v]) => n + NodeBuffer.byteLength(k) + NodeBuffer.byteLength(v), 0);
 const storage = {
   async get(k) { if (!m.storage) throw new Error("storage isn't declared"); return store.get(String(k)) ?? null; },
   async set(k, v) {
     if (!m.storage) throw new Error("storage isn't declared");
     const before = store.get(String(k));
     store.set(String(k), String(v));
-    if (storeSize() > LIMITS.storage) { before === undefined ? store.delete(String(k)) : store.set(String(k), before); throw new Error("storage is full"); }
+    if (storeSize() > LIMITS.storage) { before === undefined ? store.delete(String(k)) : store.set(String(k), before); throw new Error("storage is full: 64 KB at most"); }
   },
   async delete(k) { if (!m.storage) throw new Error("storage isn't declared"); store.delete(String(k)); },
   async keys() { if (!m.storage) throw new Error("storage isn't declared"); return [...store.keys()]; },
@@ -373,7 +538,7 @@ const outDir = v13 ? mkdtempSync(join(tmpdir(), "batiyao-plugin-files-")) : null
 const handed = new Map(); // uri -> {path, mimeType, name, size}
 let handedBytes = 0;
 function sniff(path) {
-  const b = Buffer.alloc(16); const fd = openSync(path, "r"); readSync(fd, b, 0, 16, 0); closeSync(fd);
+  const b = NodeBuffer.alloc(16); const fd = openSync(path, "r"); readSync(fd, b, 0, 16, 0); closeSync(fd);
   const h = b.toString("latin1");
   if (b[0] === 0xff && b[1] === 0xd8) return "image/jpeg";
   if (h.startsWith("\x89PNG")) return "image/png";
@@ -441,27 +606,66 @@ if (v12) {
     activity.push({ kind: "sign-in", host: originOf(new URL(si.authorization_endpoint)), at: new Date().toISOString(), result: si.token ? "signed in" : "not signed in (set BATIYAO_PLUGIN_SIGN_IN)" });
     return Boolean(si.token);
   };
-  plugin.signedIn = async (id) => Boolean(signIns.get(id)?.token);
-  plugin.signOut = async (id) => { const si = signIns.get(id); if (si) si.token = null; };
+  const declared = (id) => { const si = signIns.get(id); if (!si) throw new Error(`no sign-in "${id}" in the manifest`); return si; };
+  plugin.signedIn = async (id) => Boolean(declared(id).token);
+  plugin.signOut = async (id) => { declared(id).token = null; };
 }
 if (v11) {
   plugin.storage = storage;
   plugin.notify = (n) => {
     if (n?.method === "notifications/progress") onProgress(n.params);
-    else if (n?.method === "notifications/message") console.log("[plugin log]", n.params?.data);
-    else if (n?.method === "notifications/tools/list_changed") console.log("[plugin] tool list changed");
+    else if (n?.method === "notifications/message") print("[plugin log]", n.params?.data);
+    else if (n?.method === "notifications/tools/list_changed") print("[plugin] tool list changed");
   };
 }
-const sandbox = {
-  batiyao: { plugin },
-  fetch: sandboxFetch,
-  WebAssembly, TextEncoder, TextDecoder, URL, AbortController, setTimeout, clearTimeout,
-  crypto: { getRandomValues: (a) => crypto.getRandomValues(a), ...(v11 ? { subtle: crypto.subtle } : {}) },
-  console: { log: (...a) => console.log("[plugin log]", ...a) },
-  ...(v11 ? { WebSocket: makeWebSocket(), setInterval, clearInterval, Event, MessageEvent, EventTarget, Blob } : {}),
+Object.freeze(plugin);
+const say = (...a) => print("[plugin log]", ...a);
+// Timer ids are numbers, as in a browser.
+const timers = new Map(); let nextTimer = 1;
+const timer = (start) => (fn, ms, ...args) => {
+  const id = nextTimer++;
+  timers.set(id, start(() => { if (start === setTimeout) timers.delete(id); fn(...args); }, ms));
+  return id;
 };
-vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
-vm.runInContext(readFileSync(join(dir, m.entry_point), "utf8"), sandbox, { filename: m.entry_point });
+const stopTimer = (stop) => (id) => { stop(timers.get(id)); timers.delete(id); };
+// The page's closed list ("What the sandbox gives you"), and nothing else.
+const LIST = {
+  batiyao: Object.freeze({ plugin }),
+  fetch: sandboxFetch, Headers, Request, Response, FormData, Blob, ReadableStream,
+  URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, structuredClone, queueMicrotask,
+  setTimeout: timer(setTimeout), clearTimeout: stopTimer(clearTimeout), setInterval: timer(setInterval), clearInterval: stopTimer(clearInterval),
+  AbortController, AbortSignal, Event, EventTarget, MessageEvent, CloseEvent, DOMException,
+  performance: Object.freeze({ now: performance.now.bind(performance) }),
+  crypto: Object.freeze({ getRandomValues: crypto.getRandomValues.bind(crypto), randomUUID: crypto.randomUUID.bind(crypto), subtle: crypto.subtle }),
+  console: Object.freeze({ log: say, info: say, warn: say, error: say, debug: say, trace: say }),
+  ...(v11 ? { WebSocket: makeWebSocket() } : {}),
+};
+// Everything of the language itself, but Intl and SharedArrayBuffer, which
+// the page doesn't promise.
+const LANGUAGE = new Set(vm.runInNewContext("Object.getOwnPropertyNames(globalThis)").filter((n) => n !== "Intl" && n !== "SharedArrayBuffer"));
+process.on("unhandledRejection", (e) => print("[plugin log] Unhandled:", e?.stack ?? e));
+// Node's own Response and WebSocket look for these by their global names.
+// Node's code gets Node's; the plugin gets the list's, or nothing, and may
+// set its own.
+const nodes = { global: globalThis, Buffer: NodeBuffer, process, setImmediate, clearImmediate, TransformStream, MessagePort,
+  setTimeout, clearTimeout, setInterval, clearInterval, performance, crypto };
+const callerIsNode = () => {
+  const { stackTraceLimit, prepareStackTrace } = Error;
+  Error.stackTraceLimit = 3; Error.prepareStackTrace = (_, sites) => sites[2]?.getFileName() ?? "";
+  const from = new Error().stack;
+  Object.assign(Error, { stackTraceLimit, prepareStackTrace });
+  return String(from).startsWith("node:");
+};
+for (const n of Object.getOwnPropertyNames(globalThis)) if (!LANGUAGE.has(n)) delete globalThis[n];
+for (const [n, value] of Object.entries({ ...LIST, self: globalThis })) {
+  const fixed = ["fetch", "WebSocket", "console", "batiyao"].includes(n);
+  if (!(n in nodes)) Object.defineProperty(globalThis, n, { value, writable: !fixed, configurable: !fixed, enumerable: true });
+}
+for (const [n, own] of Object.entries(nodes)) {
+  let value = LIST[n];
+  Object.defineProperty(globalThis, n, { get: () => (callerIsNode() ? own : value), set: (v) => { value = v; }, configurable: true, enumerable: n in LIST });
+}
+vm.runInThisContext(readFileSync(join(dir, m.entry_point), "utf8"), { filename: m.entry_point });
 if (!handler) fail("the entry point never called batiyao.plugin.serve");
 
 let nextId = 1;
@@ -469,32 +673,48 @@ async function send(method, params, notify = false) {
   const message = notify ? { jsonrpc: "2.0", method, params } : { jsonrpc: "2.0", id: nextId++, method, params };
   // 60 seconds, and in 1.1 another 60 for each progress notification, up to 300.
   const started = Date.now();
-  let timer;
+  let clock;
+  const stop = () => unlater(clock);
   const deadline = new Promise((_, no) => {
     const arm = () => {
-      clearTimeout(timer);
+      stop();
       const left = Math.min(LIMITS.call, LIMITS.callMax - (Date.now() - started));
-      timer = setTimeout(() => no(new Error(`${method}: no answer in time`)), left);
-      timer.unref();
+      clock = later(() => no(new Error("no answer in time")), left);
     };
     arm();
-    onProgress = (p) => { console.log("[progress]", JSON.stringify(p)); if (v11 && p?.progressToken === params?._meta?.progressToken) arm(); };
+    onProgress = (p) => { print("[progress]", JSON.stringify(p)); if (v11 && p?.progressToken === params?._meta?.progressToken) arm(); };
   });
-  const answer = await Promise.race([handler(structuredClone(message)), deadline]);
-  clearTimeout(timer);
+  let answer;
+  try { answer = await Promise.race([handler(structuredClone(message)), deadline]); } catch (e) { fail(`${method}: ${e?.message ?? e}`); }
+  stop();
   if (notify) return null;
   if (answer?.id !== message.id) fail(`${method}: the answer's id doesn't match`);
   return answer;
 }
 
-const init = await send("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "batiyao-simulator", version: "1" } });
-console.log("initialize →", JSON.stringify(init.result));
+const init = await send("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "Batiyao", version: "2" } });
+print("initialize →", JSON.stringify(init.result));
 await send("notifications/initialized", undefined, true);
 const list = await send("tools/list", {});
-console.log("tools/list →", list.result.tools.map((t) => t.name).join(", "));
-const declared = m.tools.map((t) => t.name).sort().join();
-if (list.result.tools.map((t) => t.name).sort().join() !== declared) fail("tools/list doesn't match the manifest's tools");
+print("tools/list →", list.result.tools.map((t) => t.name).join(", "));
+// A plugin may leave out a tool the person's account can't use (1.1), but
+// never serve one its manifest doesn't show.
+const served = list.result.tools.map((t) => t.name);
+for (const n of served) if (!m.tools.some((t) => t.name === n)) fail(`tools/list has "${n}", which isn't in the manifest's tools`);
+for (const t of m.tools) {
+  const now = list.result.tools.find((x) => x.name === t.name);
+  if (!now) print(`Not offered now: ${t.name}`);
+  else if (JSON.stringify(now.inputSchema) !== JSON.stringify(t.inputSchema) || now.description !== t.description) print(`Note: tools/list describes ${t.name} differently; people and the AI see the manifest's.`);
+}
+if (toolName && !served.includes(toolName)) fail(`${toolName} isn't one of its tools`);
 if (toolName) {
+  const takes = m.tools.find((t) => t.name === toolName).inputSchema?.properties ?? {};
+  for (const [k, v] of Object.entries(toolArgs)) {
+    if (takes[k]?.contentEncoding !== "base64" || !String(v).startsWith("@")) continue;
+    const file = readFileSync(v.slice(1));
+    if (file.length > LIMITS.file) fail(`${v.slice(1)} is over 8 MB, the most the app sends`);
+    toolArgs[k] = file.toString("base64");
+  }
   inCall = true;
   const call = await send("tools/call", { name: toolName, arguments: toolArgs, _meta: { progressToken: "sim-1" } });
   inCall = false;
@@ -504,17 +724,18 @@ if (toolName) {
     call.result.content = call.result.content.filter((c) => {
       if (c.type !== "resource_link" || !String(c.uri).startsWith("batiyao-file:")) return true;
       if (handed.has(c.uri)) { named.add(c.uri); return true; }
-      console.log(`[plugin log] link dropped: ${c.uri} wasn't handed over in this call`);
+      print(`[plugin log] link dropped: ${c.uri} wasn't handed over in this call`);
       return false;
     });
   }
-  console.log("tools/call →", JSON.stringify(call.result ?? call.error, null, 2));
+  const size = NodeBuffer.byteLength(JSON.stringify(call));
+  if (size > LIMITS.answer) fail(`the answer is ${(size / (1 << 20)).toFixed(1)} MB; 16 MB at most. Hand a large file over with batiyao.plugin.files (1.3)`);
+  print("tools/call →", JSON.stringify(call.result ?? call.error, null, 2));
   if (v13) {
     // Files named in the answer are the person's; any other is deleted.
-
     for (const [uri, f] of handed) {
-      if (named.has(uri)) console.log(`[file for the person] ${f.name ?? ""} ${f.mimeType} ${f.size} B → ${f.path}`);
-      else { rmSync(f.path, { force: true }); console.log(`[file deleted, not in the answer] ${f.name ?? uri}`); }
+      if (named.has(uri)) print(`[file for the person] ${f.name ?? ""} ${f.mimeType} ${f.size} B → ${f.path}`);
+      else { rmSync(f.path, { force: true }); print(`[file deleted, not in the answer] ${f.name ?? uri}`); }
     }
   }
   const made = m.tools.find((t) => t.name === toolName);
@@ -524,5 +745,5 @@ if (toolName) {
   }
 }
 for (const s of sockets) s.close(1001, "switched off");
-console.log("\nConnections tried (the app's activity list):");
-for (const a of activity) console.log(`  ${a.at}  ${a.kind.padEnd(9)} ${a.host}  ${a.result}${a.received !== undefined ? `  in ${a.received} B` : ""}${a.sent ? `  out ${a.sent} B` : ""}${a.note ? `  (${a.note})` : ""}`);
+print("\nConnections tried (the app's activity list):");
+for (const a of activity) print(`  ${a.at}  ${a.kind.padEnd(9)} ${a.host}  ${a.result}${a.received !== undefined ? `  in ${a.received} B` : ""}${a.sent ? `  out ${a.sent} B` : ""}${a.note ? `  (${a.note})` : ""}`);
