@@ -214,6 +214,8 @@ for (const t of m.tools ?? []) {
   const host = mark["batiyao/host"];
   if (host !== undefined && !/^(local|remote|external:[a-z0-9][a-z0-9.-]*)$/.test(host)) fail(`tool ${t.name}: "batiyao/host" is "remote" or "external:<provider>"`);
   if (hosts.length && (host ?? "local") === "local") fail(`tool ${t.name}: this plugin reaches the internet, so "batiyao/host" must say where the work is done: "external:<provider>", or "remote" for a server of your own`);
+  const langs = mark["batiyao/languages"];
+  if (langs !== undefined && (!Array.isArray(langs) || !langs.length || langs.some((l) => !/^[a-z]{2}$/.test(l)))) fail(`tool ${t.name}: "batiyao/languages" is a list of ISO 639-1 codes, such as ["hi", "my"]`);
   const props = t.inputSchema?.properties ?? {};
   const files = k.files.split(" ");
   const known = [...k.needs.split(" "), ...k.also.split(" ")];
