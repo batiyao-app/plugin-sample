@@ -52,7 +52,9 @@ const TYPES = [".js", ".mjs", ".wasm", ".json", ".txt", ".md", ".png"];
 
 const complain = console.error.bind(console);
 const fail = (why) => { complain("Refused: " + why); exit(1); };
-const m = JSON.parse(readFileSync(join(dir, "batiyao-plugin.json"), "utf8"));
+const manifest = readFileSync(join(dir, "batiyao-plugin.json"));
+if (manifest.length > 1 << 20) fail("batiyao-plugin.json: more than 1 MB");
+const m = JSON.parse(manifest.toString("utf8"));
 
 const VERSIONS = ["1.0", "1.1", "1.2", "1.3"];
 if (!VERSIONS.includes(m.batiyao_plugin)) fail('batiyao_plugin must be "1.0", "1.1", "1.2" or "1.3"');
@@ -69,6 +71,10 @@ if (!seen(m.description) || m.description.length > 300) fail("description: 1 to 
 if (!/^https:\/\//.test(m.privacy_policy ?? "")) fail("privacy_policy: an https address");
 if (!["4+", "9+", "13+", "18+"].includes(m.age_rating)) fail("age_rating: 4+, 9+, 13+ or 18+");
 if (!Array.isArray(m.files) || !m.files.includes(m.entry_point)) fail("entry_point must be listed in files");
+if (!/\.m?js$/i.test(m.entry_point)) fail("entry_point: a .js or .mjs file");
+for (const f of [...m.files, m.icon ?? "icon.png"]) {
+  if (!/^[A-Za-z0-9_@+.\-/ ]{1,200}$/.test(f) || f.split("/").some((part) => ["", ".", ".."].includes(part))) fail(`"${f}": a path has letters, digits, spaces and _ - . + @ /, at most 200, with no / at the start and no . or .. in it`);
+}
 if (!Array.isArray(m.capabilities) || m.capabilities.length) fail("capabilities must be []");
 const hosts = m.allowed_hosts ?? [];
 if (hosts.length > 5) fail("allowed_hosts: at most 5");
@@ -78,11 +84,15 @@ for (const h of hosts) {
   const u = new URL(h);
   const schemes = v11 ? ["https:", "wss:"] : ["https:"];
   if (!schemes.includes(u.protocol) || originOf(u) !== h) fail(`allowed_hosts: "${h}" is not an ${schemes.join(" or ")} origin`);
-  if (/(^|\.)batiyao\.com$|^localhost$|^\d+\.\d+\.\d+\.\d+$|^\[/.test(u.hostname)) fail(`allowed_hosts: "${h}" isn't allowed`);
+  if (/(^|\.)batiyao\.com$|^\d+\.\d+\.\d+\.\d+$|^\[|\*|^[^.]+$|\.(localhost|local|internal|lan|home\.arpa|onion|test|invalid)$/.test(u.hostname)) fail(`allowed_hosts: "${h}" isn't allowed: each is a site's full name on the public internet, not Batiyao's own`);
 }
 const config = Object.freeze(JSON.parse(env.BATIYAO_PLUGIN_CONFIG ?? "{}"));
 // As the app: a required setting is never missing while the plugin runs.
 for (const [key, c] of Object.entries(m.user_config ?? {})) {
+  if (!/^[A-Za-z0-9_]{1,64}$/.test(key)) fail(`user_config: "${key}" is named with 1 to 64 letters, digits and _`);
+  if (!["string", "number", "boolean"].includes(c.type)) fail(`user_config.${key}: type is string, number or boolean`);
+  if (!seen(c.title)) fail(`user_config.${key}: needs a title people can see`);
+  if (c.default !== undefined && c.default !== null && typeof c.default !== c.type) fail(`user_config.${key}: its default isn't a ${c.type}`);
   if (c.required && (config[key] === undefined || config[key] === "")) {
     fail(`${m.display_name} needs ${c.title ?? key} first (set it in BATIYAO_PLUGIN_CONFIG)`);
   }
@@ -173,8 +183,12 @@ if (v11) {
   for (const [key, c] of Object.entries(m.user_config ?? {})) {
     if (!c.sensitive) continue;
     if (!Array.isArray(c.sent_to) || !c.sent_to.length || c.sent_to.some((o) => !hosts.includes(o))) fail(`user_config.${key}.sent_to: list the allowed_hosts it goes to`);
-    if (typeof config[key] === "string" && config[key]) secrets.push([config[key], c.sent_to, key]);
   }
+}
+// A 1.0 manifest needn't say where a setting goes: then it can go to them all.
+for (const [key, c] of Object.entries(m.user_config ?? {})) {
+  const value = c.sensitive && config[key] !== undefined ? String(config[key]) : "";
+  if (value) secrets.push([value, c.sent_to?.length ? c.sent_to : hosts, key]);
 }
 // The logo is required (owner): a real, square PNG of 256–1024 pixels, at most 256 KB.
 if (!m.icon) fail("icon: every plugin needs a clear logo (a square PNG)");
@@ -192,7 +206,12 @@ if (!m.icon) fail("icon: every plugin needs a clear logo (a square PNG)");
 const FILE_KINDS = /^(image|video|audio|file|photo|picture|document|pdf)s?$|_file$/;
 const MAKER = /^(create|make|generate|add|upload)_/;
 const isFileObject = (v) => v?.type === "object" && v.properties?.download_url && v.properties?.file_id;
-for (const t of m.tools ?? []) {
+if (!Array.isArray(m.tools)) fail("tools is missing");
+for (const t of m.tools) {
+  if (!/^[A-Za-z0-9_.-]{1,128}$/.test(t.name ?? "")) fail(`tool "${t.name}": a name has 1 to 128 letters, digits and _ . -`);
+  if (m.tools.filter((o) => o.name === t.name).length > 1) fail(`two tools are called ${t.name}`);
+  if (typeof t.description !== "string") fail(`tool ${t.name}: needs a description`);
+  if (t.inputSchema?.type !== "object") fail(`tool ${t.name}: needs an inputSchema of type object`);
   const a = t.annotations ?? {};
   if (typeof a.readOnlyHint !== "boolean" || typeof a.destructiveHint !== "boolean") fail(`tool ${t.name}: rule 1, set annotations.readOnlyHint and destructiveHint`);
   const props = t.inputSchema?.properties ?? {};
@@ -220,26 +239,26 @@ for (const t of m.tools ?? []) {
 // input its kind needs, by the kind's name; a list of files is one input for
 // each (image, image_2). From https://batiyao.com/spec/ai-engine/v1.
 const KINDS_OF_WORK = {
-  "audio.separate": { needs: "audio stems", also: "", files: "audio" },
-  "audio.speech": { needs: "text voice language", also: "speed", files: "" },
-  "audio.transcribe": { needs: "audio", also: "language", files: "audio" },
-  "audio.voice": { needs: "text voice_sample language", also: "", files: "voice_sample" },
-  "image.edit": { needs: "image prompt", also: "image_2 image_3 image_4 operation mask strength seed", files: "image image_2 image_3 image_4 mask" },
-  "image.generate": { needs: "prompt aspect_ratio", also: "negative_prompt count seed style", files: "" },
-  "music.accompany": { needs: "track instruments prompt", also: "lyrics seed", files: "track" },
-  "music.extend": { needs: "track duration_s", also: "prompt lyrics seed", files: "track" },
-  "music.generate": { needs: "prompt duration_s", also: "lyrics instrumental seed language bpm key time_signature", files: "" },
-  "music.layer": { needs: "track part prompt", also: "lyrics seed", files: "track" },
-  "music.repaint": { needs: "track start_s end_s", also: "prompt lyrics seed", files: "track" },
-  "music.restyle": { needs: "track prompt", also: "keep_vocals strength lyrics seed", files: "track" },
-  "text.generate": { needs: "prompt", also: "language max_tokens", files: "" },
-  "text.transform": { needs: "instruction", also: "text file file_2 file_3 file_4 language max_tokens", files: "file file_2 file_3 file_4" },
-  "video.animate": { needs: "image prompt duration_s", also: "end_image frame seed", files: "image end_image" },
-  "video.generate": { needs: "prompt duration_s aspect_ratio", also: "reference_image reference_image_2 reference_image_3 reference_image_4 seed", files: "reference_image reference_image_2 reference_image_3 reference_image_4" },
-  "video.motion": { needs: "image video prompt", also: "aspect_ratio duration_s seed", files: "image video" },
-  "video.recast": { needs: "image video prompt", also: "who seed", files: "image video" },
-  "video.restyle": { needs: "video prompt", also: "seed", files: "video" },
-  "video.speak": { needs: "image audio prompt", also: "second_audio speakers layout aspect_ratio duration_s seed", files: "image audio second_audio" },
+  "audio.separate": { needs: "audio stems", also: "", files: "audio", defaults: {}, types: { stems: "array" } },
+  "audio.speech": { needs: "text voice language", also: "speed", files: "", defaults: { speed: 1 }, types: { speed: "number" } },
+  "audio.transcribe": { needs: "audio", also: "language", files: "audio", defaults: {}, types: {} },
+  "audio.voice": { needs: "text voice_sample language", also: "", files: "voice_sample", defaults: {}, types: {} },
+  "image.edit": { needs: "image prompt", also: "image_2 image_3 image_4 operation mask strength seed", files: "image image_2 image_3 image_4 mask", defaults: { operation: "change", strength: 0.6 }, types: { strength: "number", seed: "integer" } },
+  "image.generate": { needs: "prompt aspect_ratio", also: "negative_prompt count seed style", files: "", defaults: { count: 1 }, types: { count: "integer", seed: "integer" } },
+  "music.accompany": { needs: "track instruments prompt", also: "lyrics seed", files: "track", defaults: {}, types: { instruments: "array", seed: "integer" } },
+  "music.extend": { needs: "track duration_s", also: "prompt lyrics seed", files: "track", defaults: {}, types: { duration_s: "integer", seed: "integer" } },
+  "music.generate": { needs: "prompt duration_s", also: "lyrics instrumental seed language bpm key time_signature", files: "", defaults: { instrumental: false }, types: { duration_s: "integer", instrumental: "boolean", seed: "integer", bpm: "integer" } },
+  "music.layer": { needs: "track part prompt", also: "lyrics seed", files: "track", defaults: {}, types: { seed: "integer" } },
+  "music.repaint": { needs: "track start_s end_s", also: "prompt lyrics seed", files: "track", defaults: {}, types: { start_s: "number", end_s: "number", seed: "integer" } },
+  "music.restyle": { needs: "track prompt", also: "keep_vocals strength lyrics seed", files: "track", defaults: { keep_vocals: true, strength: 0.5 }, types: { keep_vocals: "boolean", strength: "number", seed: "integer" } },
+  "text.generate": { needs: "prompt", also: "language max_tokens", files: "", defaults: { max_tokens: 1024 }, types: { max_tokens: "integer" } },
+  "text.transform": { needs: "instruction", also: "text file file_2 file_3 file_4 language max_tokens", files: "file file_2 file_3 file_4", defaults: { max_tokens: 1024 }, types: { max_tokens: "integer" } },
+  "video.animate": { needs: "image prompt duration_s", also: "end_image frame seed", files: "image end_image", defaults: { frame: "first" }, types: { duration_s: "integer", seed: "integer" } },
+  "video.generate": { needs: "prompt duration_s aspect_ratio", also: "reference_image reference_image_2 reference_image_3 reference_image_4 seed", files: "reference_image reference_image_2 reference_image_3 reference_image_4", defaults: {}, types: { duration_s: "integer", seed: "integer" } },
+  "video.motion": { needs: "image video prompt", also: "aspect_ratio duration_s seed", files: "image video", defaults: {}, types: { duration_s: "number", seed: "integer" } },
+  "video.recast": { needs: "image video prompt", also: "who seed", files: "image video", defaults: {}, types: { seed: "integer" } },
+  "video.restyle": { needs: "video prompt", also: "seed", files: "video", defaults: {}, types: { seed: "integer" } },
+  "video.speak": { needs: "image audio prompt", also: "second_audio speakers layout aspect_ratio duration_s seed", files: "image audio second_audio", defaults: { speakers: "sequence", layout: "left_right" }, types: { duration_s: "number", seed: "integer" } },
 };
 for (const t of m.tools ?? []) {
   const mark = t._meta ?? {};
@@ -251,6 +270,8 @@ for (const t of m.tools ?? []) {
   const host = mark["batiyao/host"];
   if (host !== undefined && !/^(local|remote|external:[a-z0-9][a-z0-9.-]*)$/.test(host)) fail(`tool ${t.name}: "batiyao/host" is "remote" or "external:<provider>"`);
   if (hosts.length && (host ?? "local") === "local") fail(`tool ${t.name}: this plugin reaches the internet, so "batiyao/host" must say where the work is done: "external:<provider>", or "remote" for a server of your own`);
+  const provider = host?.startsWith("external:") ? host.slice(9) : null;
+  if (provider && !mark["batiyao/model"].startsWith(provider + "/")) fail(`tool ${t.name}: "batiyao/model" starts with the provider in "batiyao/host": "${provider}/${mark["batiyao/model"]}"`);
   const langs = mark["batiyao/languages"];
   if (langs !== undefined && (!Array.isArray(langs) || !langs.length || langs.some((l) => !/^[a-z]{2}$/.test(l)))) fail(`tool ${t.name}: "batiyao/languages" is a list of ISO 639-1 codes, such as ["hi", "my"]`);
   const props = t.inputSchema?.properties ?? {};
@@ -259,6 +280,16 @@ for (const t of m.tools ?? []) {
   for (const n of k.needs.split(" ")) if (!props[n]) fail(`tool ${t.name}: ${kind} needs an input called "${n}"`);
   for (const n of files) if (props[n] && props[n].contentEncoding !== "base64") fail(`tool ${t.name}: "${n}" must take the file as base64 ("contentEncoding": "base64")`);
   for (const n of t.inputSchema?.required ?? []) if (!known.includes(n)) fail(`tool ${t.name}: "${n}" is required, but ${kind} has no such input, so Batiyao would never send it`);
+  const always = [...k.needs.split(" "), ...Object.keys(k.defaults)];
+  for (const n of t.inputSchema?.required ?? []) if (!always.includes(n)) fail(`tool ${t.name}: "${n}" is required, but a request for ${kind} doesn't always have it`);
+  for (const n of known) {
+    if (!props[n] || files.includes(n)) continue;
+    const wants = k.types[n] ?? "string", has = [props[n].type].flat();
+    // A whole number may be asked of either; a fraction only of number.
+    if (!has.includes(wants) && !(wants === "integer" && has.includes("number"))) fail(`tool ${t.name}: ${kind}'s "${n}" is of type ${wants}`);
+    const usual = k.defaults[n], { enum: some, minimum = usual, maximum = usual } = props[n];
+    if (usual !== undefined && (some && !some.includes(usual) || usual < minimum || usual > maximum)) fail(`tool ${t.name}: "${n}" must take ${JSON.stringify(usual)}: a request without one means that`);
+  }
 }
 let total = 0;
 for (const f of m.files) {
@@ -271,9 +302,10 @@ if (statSync(join(dir, m.entry_point)).size > LIMITS.entry) fail("entry_point: m
 // What the app's activity list shows: what was tried, never the contents.
 const activity = [];
 const OWNED = /^(host|content-length|connection|transfer-encoding|upgrade|keep-alive|te|trailer|expect|proxy-.*)$/i;
+const NOT_IN_10 = /^(cookie2?|origin|referer|user-agent|via|forwarded|accept-encoding|date|sec-.*|x-forwarded-.*)$/i;
 function headersOf(h) {
   const out = {};
-  for (const [k, v] of new Headers(h ?? {})) if (!OWNED.test(k)) out[k] = v;
+  for (const [k, v] of new Headers(h ?? {})) if (!OWNED.test(k) && v.length <= 8192 && (v11 || !NOT_IN_10.test(k))) out[k] = v;
   return out;
 }
 // A sensitive setting, and a sign-in's token however the plugin came by it,
