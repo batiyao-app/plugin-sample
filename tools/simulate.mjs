@@ -534,13 +534,13 @@ function makeWebSocket() {
       sockets.add(this);
       const fire = (type, ev) => { this.dispatchEvent(ev); this["on" + type]?.(ev); };
       let idle, opened = false;
-      const touch = () => { unlater(idle); idle = later(() => this.close(1008, "idle"), LIMITS.wsIdle).unref(); };
+      const touch = () => { unlater(idle); idle = later(() => this._end(1008, "idle"), LIMITS.wsIdle).unref(); };
       ws.onopen = () => { opened = true; touch(); fire("open", new Event("open")); };
       ws.onmessage = (e) => {
         touch();
         const size = typeof e.data === "string" ? NodeBuffer.byteLength(e.data) : e.data.byteLength;
         entry.received += size;
-        if (size > LIMITS.wsMessage) { this.close(1009, "message too big"); return; }
+        if (size > LIMITS.wsMessage) { this._end(1009, "message too big"); return; }
         const text = typeof e.data === "string";
         const bytes = kept(8).length ? maskBytes(NodeBuffer.from(e.data)) : null;
         const own = !bytes ? e.data : text ? bytes.toString("utf8") : new Uint8Array(bytes).buffer;
@@ -551,39 +551,62 @@ function makeWebSocket() {
       ws.onclose = (e) => {
         unlater(idle); sockets.delete(this);
         // Node says 1002 for a connection that never opened; the app says 1006.
-        const code = this._closeCode ?? (opened ? e.code : 1006);
-        const ev = Object.assign(new CloseEvent("close", { code, reason: this._closeReason ?? maskTokens(e.reason), wasClean: opened && e.wasClean }), { status: code === 1006 ? 0 : undefined });
+        const code = opened ? this._closeCode ?? e.code : 1006;
+        const ev = Object.assign(new CloseEvent("close", { code, reason: opened ? this._closeReason ?? maskTokens(e.reason) : "", wasClean: opened && e.wasClean }), { status: code === 1006 ? 0 : undefined });
         fire("close", ev);
       };
     }
-    get readyState() { return this._refused ? 3 : this._ws.readyState; }
-    get bufferedAmount() { return this._ws?.bufferedAmount ?? 0; }
+    get readyState() { return this._refused ? 3 : this._closing ? Math.max(2, this._ws.readyState) : this._ws.readyState; }
+    get bufferedAmount() { return (this._waiting ?? 0) + (this._ws?.bufferedAmount ?? 0); }
     get protocol() { return this._ws?.protocol ?? ""; }
     get url() { return maskTokens(this._ws?.url ?? ""); }
     send(data) {
       if (this._refused) throw new DOMException("InvalidStateError", "InvalidStateError");
-      const size = typeof data === "string" ? NodeBuffer.byteLength(data) : data.byteLength ?? data.size;
-      if (size > LIMITS.wsMessage) { this.close(1009, "message too big"); return; }
+      if (this.readyState === 0) throw new DOMException("It is still connecting.", "InvalidStateError");
+      if (this.readyState > 1) return;
+      const blob = data instanceof Blob;
+      if (!blob) data = ArrayBuffer.isView(data) ? NodeBuffer.from(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)) : data instanceof ArrayBuffer ? NodeBuffer.from(data.slice(0)) : String(data);
+      const size = blob ? data.size : NodeBuffer.byteLength(data);
+      if (size > LIMITS.wsMessage) { this._end(1009, "message too big"); return; }
+      if (!blob && !this._waiting) { this._put(data, size); return; }
+      // In order: a Blob is read first, and what is sent after it waits.
+      this._waiting = (this._waiting ?? 0) + size;
+      this._after(async () => {
+        if (blob) data = NodeBuffer.from(await data.arrayBuffer());
+        this._waiting -= size;
+        if (this._ws.readyState === 1) this._put(data, size);
+      });
+    }
+    _after(what) { this._queue = (this._queue ?? Promise.resolve()).then(what); }
+    _put(data, size) {
       // As the app: a secret meant for another host closes the socket (1008).
-      const bytes = ArrayBuffer.isView(data) ? NodeBuffer.from(data.buffer, data.byteOffset, data.byteLength) : data instanceof ArrayBuffer ? NodeBuffer.from(data) : null;
-      try { checkSecrets(this._entry.host, bytes ? "" : String(data), bytes); } catch (e) {
+      const text = typeof data === "string";
+      try { checkSecrets(this._entry.host, text ? data : "", text ? null : data); } catch (e) {
         this._entry.result = "refused: " + e.message;
-        this.close(1008, "policy");
+        this._end(1008, "policy");
         return;
       }
       this._entry.sent += size;
       this._ws.send(data);
     }
+    // What the plugin sent before goes out first, as in browsers.
+    close(code, reason) {
+      if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999)) throw new DOMException("A close code is 1000 or 3000 to 4999.", "InvalidAccessError");
+      if (NodeBuffer.byteLength(String(reason ?? "")) > 123) throw new DOMException("A close reason is 123 bytes at most.", "SyntaxError");
+      if (this.readyState > 1) return;
+      if (!this._waiting) { this._end(code ?? 1000, reason); return; }
+      this._closing = true;
+      this._after(() => this._end(code ?? 1000, reason));
+    }
     // A client may only send 1000 or 3000–4999; the limits' 1008/1009 and
     // switching off (1001) close with 1000 on the wire.
-    close(code, reason) {
-      if (this._refused) return;
+    _end(code, reason) {
+      if (this._refused || this._ws.readyState > 1) return;
       // The reason reaches the site too, so a secret may not ride in it.
       try { checkSecrets(this._entry.host, String(reason ?? "")); } catch (e) { this._entry.result = "refused: " + e.message; code = 1008; reason = "policy"; }
       // The plugin is told the real reason (1008, 1009, 1001); the wire gets 1000.
-      if (code !== undefined) { this._closeCode = code; this._closeReason = reason; }
-      const wire = code === undefined || code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
-      this._ws.close(wire, reason);
+      this._closeCode = code; this._closeReason = reason ?? "";
+      this._ws.close(code === 1000 || code >= 3000 ? code : 1000, reason);
     }
   };
 }
@@ -819,6 +842,6 @@ if (toolName) {
     if (!Object.keys(sc).some((k) => k.endsWith("_id"))) fail(`tool ${toolName}: rule 5, the result's structuredContent must carry its <kind>_id`);
   }
 }
-for (const s of sockets) s.close(1001, "switched off");
+for (const s of sockets) s._end(1001, "switched off");
 print("\nConnections tried (the app's activity list):");
 for (const a of activity) print(`  ${a.at}  ${a.kind.padEnd(9)} ${a.host}  ${a.result}${a.received !== undefined ? `  in ${a.received} B` : ""}${a.sent ? `  out ${a.sent} B` : ""}${a.note ? `  (${a.note})` : ""}`);
