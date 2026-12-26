@@ -61,8 +61,11 @@ const v11 = at("1.1");
 const v12 = at("1.2");
 const v13 = at("1.3");
 if (!/^[a-z0-9-]{3,40}$/.test(m.name ?? "")) fail("name: 3 to 40 lowercase letters, digits and -");
-if (!m.display_name || m.display_name.length > 40) fail("display_name: 1 to 40 characters");
-if (!m.description || m.description.length > 300) fail("description: 1 to 300 characters");
+// Words people see need something to see: a letter, a digit, a sign.
+const BLANK = new Set([0x115f, 0x1160, 0x2800, 0x3164, 0xffa0]);
+const seen = (t) => typeof t === "string" && [...t].some((c) => /[\p{L}\p{N}\p{P}\p{S}]/u.test(c) && !BLANK.has(c.codePointAt(0)));
+if (!seen(m.display_name) || m.display_name.length > 40) fail("display_name: 1 to 40 characters people can see");
+if (!seen(m.description) || m.description.length > 300) fail("description: 1 to 300 characters people can see");
 if (!/^https:\/\//.test(m.privacy_policy ?? "")) fail("privacy_policy: an https address");
 if (!["4+", "9+", "13+", "18+"].includes(m.age_rating)) fail("age_rating: 4+, 9+, 13+ or 18+");
 if (!Array.isArray(m.files) || !m.files.includes(m.entry_point)) fail("entry_point must be listed in files");
@@ -92,12 +95,16 @@ if (m.sign_in !== undefined && !v12) fail('sign_in needs "batiyao_plugin": "1.2"
 for (const si of m.sign_in ?? []) {
   if (!/^[a-z0-9-]{2,20}$/.test(si.id ?? "")) fail("sign_in.id: 2 to 20 lowercase letters, digits and -");
   if (signIns.has(si.id)) fail(`sign_in.id "${si.id}" is used twice`);
-  if (!si.title || si.title.length > 40) fail(`sign_in ${si.id}: title of at most 40 characters`);
+  if (!seen(si.title) || si.title.length > 40) fail(`sign_in ${si.id}: title of at most 40 characters people can see`);
   if (!/^https:\/\//.test(si.authorization_endpoint ?? "")) fail(`sign_in ${si.id}: authorization_endpoint must be https`);
+  const pageAt = new URL(si.authorization_endpoint);
+  if (/(^|\.)batiyao\.com$/.test(pageAt.hostname)) fail(`sign_in ${si.id}: authorization_endpoint can't be Batiyao's own`);
   const tokenAt = new URL(si.token_endpoint ?? "x:");
   if (tokenAt.protocol !== "https:" || !hosts.includes(originOf(tokenAt))) fail(`sign_in ${si.id}: token_endpoint's origin must be in allowed_hosts`);
   if (!si.client_id) fail(`sign_in ${si.id}: client_id`);
   if (!Array.isArray(si.sent_to) || !si.sent_to.length || si.sent_to.some((o) => !hosts.includes(o))) fail(`sign_in ${si.id}: sent_to must list allowed_hosts`);
+  // People are shown both, when the sign-in is finished somewhere else.
+  if (tokenAt.hostname !== pageAt.hostname) print(`People are told: ${si.title}, at ${pageAt.hostname}, completed by ${tokenAt.hostname}`);
   signIns.set(si.id, { ...si, token: tokens[si.id] ?? null });
 }
 // Fills in {{sign_in:<id>}} for a request to `origin`, or refuses.
@@ -110,13 +117,43 @@ function fillSignIns(origin, text) {
     return si.token;
   });
 }
-function maskTokens(text) {
-  for (const si of signIns.values()) {
-    if (!si.token) continue;
-    text = text.split(si.token).join(`{{sign_in:${si.id}}}`).split(encodeURIComponent(si.token)).join(`{{sign_in:${si.id}}}`);
+// A secret in any spelling a site may give it back in, or a plugin may send
+// it in: as it is, as addresses and forms write it (percent-encoded, once or
+// more), as JSON and as HTML do. Looked for in bytes, one letter a byte.
+const NAMED = { "&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos", "/": "sol", "+": "plus", "=": "equals", ".": "period", "_": "lowbar", "-": "hyphen" };
+const latin = (t) => NodeBuffer.from(t, "utf8").toString("latin1");
+const quote = (t) => t.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+const anyCase = (hex) => hex.replace(/[a-f]/g, (c) => `[${c}${c.toUpperCase()}]`);
+const spellings = new Map();
+function spelled(value) {
+  if (!spellings.has(value)) {
+    const each = [...value].map((c) => {
+      const code = c.codePointAt(0);
+      const hex = (n, w) => anyCase(n.toString(16).padStart(w, "0"));
+      const ways = [quote(latin(c)), [...NodeBuffer.from(c, "utf8")].map((b) => `%(?:25)*${hex(b, 2)}`).join(""),
+        [...Array(c.length)].map((_, i) => `\\\\+u${hex(c.charCodeAt(i), 4)}`).join(""), `&#0*${code};`, `&#[xX]0*${hex(code, 1)};`];
+      if (code < 256) ways.push(`\\\\+x${hex(code, 2)}`);
+      if (`/"'\\`.includes(c)) ways.push(`\\\\+${quote(c)}`);
+      if (c === " ") ways.push("\\+", "%(?:25)*2[bB]");
+      if (NAMED[c]) ways.push(`&${NAMED[c]};`);
+      return `(?:${ways.join("|")})`;
+    });
+    spellings.set(value, each.join(""));
   }
-  return text;
+  return spellings.get(value);
 }
+const holds = (bytes, value, flags = "") => new RegExp(spelled(value), flags).test(typeof bytes === "string" ? latin(bytes) : bytes.toString("latin1"));
+// A site that gives a token back: its mark stands in its place, so the
+// plugin never reads one. In a body or a message only from 8 characters.
+const kept = (least) => [...signIns.values()].filter((si) => si.token && si.token.length >= least).sort((a, b) => b.token.length - a.token.length);
+function maskBytes(bytes, least = 8) {
+  const all = kept(least);
+  if (!all.length) return bytes;
+  let t = bytes.toString("latin1");
+  for (const si of all) t = t.replace(new RegExp(spelled(si.token), "g"), `{{sign_in:${si.id}}}`);
+  return NodeBuffer.from(t, "latin1");
+}
+const maskTokens = (text) => (kept(1).length ? maskBytes(NodeBuffer.from(text, "utf8"), 1).toString("utf8") : text);
 function fillRequest(origin, url, headers, entry) {
   if (!v12) return url;
   const used = new Set();
@@ -131,7 +168,7 @@ function fillRequest(origin, url, headers, entry) {
 const secrets = []; // [value, origins it may go to]
 if (v11) {
   const purposes = m.host_purposes ?? {};
-  for (const h of hosts) if (!(purposes[h] ?? "").trim() || purposes[h].length > 100) fail(`host_purposes: "${h}" needs a sentence of at most 100 characters`);
+  for (const h of hosts) if (!seen(purposes[h]) || purposes[h].length > 100) fail(`host_purposes: "${h}" needs a sentence of at most 100 characters`);
   for (const k of Object.keys(purposes)) if (!hosts.includes(k)) fail(`host_purposes: "${k}" isn't in allowed_hosts`);
   for (const [key, c] of Object.entries(m.user_config ?? {})) {
     if (!c.sensitive) continue;
@@ -239,16 +276,13 @@ function headersOf(h) {
   for (const [k, v] of new Headers(h ?? {})) if (!OWNED.test(k)) out[k] = v;
   return out;
 }
-// A sensitive setting may reach only the hosts it lists in sent_to: not in
-// an address, a header, a body or a WebSocket message, as it is or escaped.
+// A sensitive setting, and a sign-in's token however the plugin came by it,
+// may reach only the hosts in its sent_to: not in an address, a header, a
+// body, a WebSocket message or the reason one closes with, in any spelling.
 function checkSecrets(origin, words, bytes) {
-  for (const [value, to, key] of secrets) {
-    if (to.includes(origin)) continue;
-    const forms = [value, encodeURIComponent(value)];
-    if (forms.some((f) => words.includes(f) || (bytes && NodeBuffer.from(bytes).includes(f)))) {
-      throw new TypeError(`The setting "${key}" may not be sent to ${bare(origin)}.`);
-    }
-  }
+  const held = (value) => holds(words, value) || (bytes && holds(NodeBuffer.from(bytes), value));
+  for (const [value, to, key] of secrets) if (!to.includes(origin) && held(value)) throw new TypeError(`The setting "${key}" may not be sent to ${bare(origin)}.`);
+  for (const si of kept(1)) if (!si.sent_to.includes(origin) && held(si.token)) throw new TypeError(`Sign-in "${si.id}" may not be sent to ${bare(origin)}.`);
 }
 const bare = (origin) => origin.replace(/^[a-z]+:\/\//, "");
 const headerWords = (h) => Object.entries(h).map(([k, v]) => `\n${k}: ${v}`).join("");
@@ -304,6 +338,8 @@ async function publicAddress(host) {
 // what the connection needs: no User-Agent, no Accept.
 async function request(url, method, headers, body, signal) {
   const at = await publicAddress(url.hostname);
+  // Signed in, only what can be read here: a token given back is looked for.
+  if (kept(1).length && headers["accept-encoding"] !== "identity") headers = { ...headers, "accept-encoding": "gzip" };
   return new Promise((resolve, reject) => {
     const req = https.request(url, { method, agent: false, signal, lookup: (_, o, cb) => (o.all ? cb(null, [at]) : cb(null, at.address, at.family)),
       headers: { "accept-encoding": "gzip", ...headers, ...(body ? { "content-length": body.length } : {}) } }, (res) => {
@@ -377,9 +413,6 @@ async function sandboxFetch(input, init = {}) {
         if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) { method = "GET"; body = null; delete headers["content-type"]; }
         // Each hop is its own site: secrets, sign-ins and cookies again.
         if (to !== origin) {
-          for (const si of signIns.values()) {
-            if (si.token && !si.sent_to.includes(to) && (next.href + headerWords(headers)).includes(si.token)) refuse(`sign-in "${si.id}" may not be sent to ${bare(to)}`);
-          }
           try { checkSecrets(to, next.href + headerWords(headers), body); } catch (e) { refuse(e.message); }
           if (v11) cookieRule(to, headers, entry);
         }
@@ -390,11 +423,13 @@ async function sandboxFetch(input, init = {}) {
       const all = [];
       for (let i = 0; i < res.raw.length; i += 2) {
         const cookie = /^set-cookie2?$/i.test(res.raw[i]);
+        // A header whose name holds a token is left out.
+        if (kept(8).some((si) => holds(res.raw[i], si.token, "i"))) continue;
         // 1.0 never shows a plugin the cookies a site set; 1.1 shows all.
         if (!cookie || v11) all.push([res.raw[i].toLowerCase(), maskTokens(res.raw[i + 1])]);
       }
       const none = method === "HEAD" || [204, 205, 304].includes(res.status);
-      const answer = new Response(none || !res.body.length ? null : new Uint8Array(res.body), { status: res.status, statusText: res.statusText, headers: all.filter(([k]) => !/^set-cookie2?$/.test(k)) });
+      const answer = new Response(none || !res.body.length ? null : new Uint8Array(maskBytes(res.body)), { status: res.status, statusText: maskTokens(res.statusText), headers: all.filter(([k]) => !/^set-cookie2?$/.test(k)) });
       return v11 ? dress(answer, all, maskTokens(target.href), hop > 0) : answer;
     }
   } finally {
@@ -473,7 +508,10 @@ function makeWebSocket() {
         const size = typeof e.data === "string" ? NodeBuffer.byteLength(e.data) : e.data.byteLength;
         entry.received += size;
         if (size > LIMITS.wsMessage) { this.close(1009, "message too big"); return; }
-        const data = typeof e.data === "string" || this.binaryType === "arraybuffer" ? e.data : new Blob([e.data]);
+        const text = typeof e.data === "string";
+        const bytes = kept(8).length ? maskBytes(NodeBuffer.from(e.data)) : null;
+        const own = !bytes ? e.data : text ? bytes.toString("utf8") : new Uint8Array(bytes).buffer;
+        const data = text || this.binaryType === "arraybuffer" ? own : new Blob([own]);
         fire("message", new MessageEvent("message", { data }));
       };
       ws.onerror = () => fire("error", new Event("error"));
@@ -481,14 +519,14 @@ function makeWebSocket() {
         unlater(idle); sockets.delete(this);
         // Node says 1002 for a connection that never opened; the app says 1006.
         const code = this._closeCode ?? (opened ? e.code : 1006);
-        const ev = Object.assign(new CloseEvent("close", { code, reason: this._closeReason ?? e.reason, wasClean: opened && e.wasClean }), { status: code === 1006 ? 0 : undefined });
+        const ev = Object.assign(new CloseEvent("close", { code, reason: this._closeReason ?? maskTokens(e.reason), wasClean: opened && e.wasClean }), { status: code === 1006 ? 0 : undefined });
         fire("close", ev);
       };
     }
     get readyState() { return this._refused ? 3 : this._ws.readyState; }
     get bufferedAmount() { return this._ws?.bufferedAmount ?? 0; }
     get protocol() { return this._ws?.protocol ?? ""; }
-    get url() { return this._ws?.url ?? ""; }
+    get url() { return maskTokens(this._ws?.url ?? ""); }
     send(data) {
       if (this._refused) throw new DOMException("InvalidStateError", "InvalidStateError");
       const size = typeof data === "string" ? NodeBuffer.byteLength(data) : data.byteLength ?? data.size;
@@ -732,6 +770,8 @@ if (toolName) {
   }
   const size = NodeBuffer.byteLength(JSON.stringify(call));
   if (size > LIMITS.answer) fail(`the answer is ${(size / (1 << 20)).toFixed(1)} MB; 16 MB at most. Hand a large file over with batiyao.plugin.files (1.3)`);
+  // As the app: an answer goes on to an AI model, so a secret may not be in it.
+  for (const [value, , key] of secrets) if (value.length >= 8 && holds(JSON.stringify(call), value)) fail(`the answer has the setting "${key}" in it`);
   print("tools/call →", JSON.stringify(call.result ?? call.error, null, 2));
   if (v13) {
     // Files named in the answer are the person's; any other is deleted.
