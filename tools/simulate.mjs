@@ -489,7 +489,8 @@ function makeWebSocket() {
       if (!listed) { entry.result = `refused: ${origin} is not in allowed_hosts`; throw new DOMException(`${origin} is not in allowed_hosts.`, "SecurityError"); }
       if ([...sockets].filter((s) => s.readyState < 2).length >= LIMITS.wsAtOnce) refuse("too many open at once");
       const headers = headersOf(options.headers);
-      try { checkSecrets(origin, url.href + headerWords(headers)); } catch (e) { refuse(e.message); }
+      // The protocols reach the site too, as a header.
+      try { checkSecrets(origin, [url.href + headerWords(headers), ...[protocols ?? []].flat()].join("\n")); } catch (e) { refuse(e.message); }
       cookieRule(origin, headers, entry);
       let target = url;
       try { target = fillRequest(origin, url, headers, entry); } catch (e) { refuse(e.message); }
